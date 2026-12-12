@@ -101,6 +101,10 @@ impl LangPref {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -109,6 +113,8 @@ pub struct AppSettings {
     pub visualizer: VisualizerKind,
     pub show_translation: bool,
     pub dynamic_cover_accent: bool,
+    #[serde(default = "default_true")]
+    pub background_audio: bool,
     pub cache_limit_mb: u64,
     pub lang: LangPref,
 }
@@ -121,6 +127,7 @@ impl Default for AppSettings {
             visualizer: VisualizerKind::SpectrumBars,
             show_translation: true,
             dynamic_cover_accent: true,
+            background_audio: true,
             cache_limit_mb: 512,
             lang: LangPref::Auto,
         }
@@ -248,12 +255,18 @@ mod tests {
         assert_eq!(loaded.profile.unwrap().uid, 42);
 
         let mut st = AppStateFile::default();
+        assert!(st.settings.background_audio);
         st.settings.quality = AudioQuality::Lossless;
+        st.settings.background_audio = false;
         st.liked_ids = vec![101, 202];
         store.save_state(&st);
         let loaded_st = store.load_state();
         assert_eq!(loaded_st.settings.quality, AudioQuality::Lossless);
+        assert!(!loaded_st.settings.background_audio);
         assert_eq!(loaded_st.liked_ids, vec![101, 202]);
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"cache_limit_mb":256}"#).unwrap();
+        assert!(legacy.background_audio);
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -371,10 +371,6 @@ pub fn view(
         Msg::CyclePlayingRightView,
         if english { "Lyrics/Queue" } else { "歌词/队列" },
     )
-    .on_secondary(
-        Msg::ToggleLikeCurrent,
-        if english { "Like" } else { "红心" },
-    )
 }
 
 fn build_lyrics_view(
@@ -527,6 +523,7 @@ fn build_comments_view(model: &UiModel, english: bool) -> Element<Msg> {
             .padding(Insets::xy(14.0, 10.0))
             .radius(14.0)
             .fill_width()
+            .focusable()
         })
         .collect();
 

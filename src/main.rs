@@ -19,7 +19,7 @@ use rayui::media::{Action as MediaAction, Command as MediaCommand, Info as Media
 use rayui::platform::input::{Button, Controls};
 use rayui::prelude::*;
 use state::{MainTab, Msg, Overlay, PlayingRightView, SubPage, UiModel, WorkerMsg};
-use store::{AppStateFile, SessionFile, Store};
+use store::{AppStateFile, LangPref, SessionFile, Store, ThemeKind, VisualizerKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -374,6 +374,26 @@ impl CloudWaveApp {
     }
 
     fn sync_media_session(&mut self, force_all: bool) {
+        if !self.model.settings.background_audio {
+            if self.last_media_track_id.is_some() || force_all {
+                self.media.end();
+                self.last_media_track_id = None;
+                self.last_media_art = None;
+                self.last_media_queue_len = 0;
+            }
+            return;
+        }
+        if force_all {
+            self.media.set_actions(
+                MediaAction::PLAY
+                    | MediaAction::PAUSE
+                    | MediaAction::NEXT
+                    | MediaAction::PREVIOUS
+                    | MediaAction::SEEK
+                    | MediaAction::SKIP_TO
+                    | MediaAction::STOP,
+            );
+        }
         let Some(track) = self.model.queue.get(self.model.queue_index) else {
             if force_all {
                 self.media.set_state(MediaState::Stopped, None);
@@ -846,38 +866,40 @@ impl App for CloudWaveApp {
             }
         }
 
-        // 3. Poll Gizlet OS media session commands
-        while let Some(cmd) = self.media.poll() {
-            match cmd {
-                MediaCommand::Play => {
-                    if self.audio.status == PlaybackStatus::Paused {
-                        self.audio.resume();
-                    } else if self.audio.status == PlaybackStatus::Stopped
-                        && !self.model.queue.is_empty()
-                    {
-                        self.start_playing_index(self.model.queue_index, cx.now);
+        // 3. Poll Gizlet OS media session commands when background audio is enabled
+        if self.model.settings.background_audio {
+            while let Some(cmd) = self.media.poll() {
+                match cmd {
+                    MediaCommand::Play => {
+                        if self.audio.status == PlaybackStatus::Paused {
+                            self.audio.resume();
+                        } else if self.audio.status == PlaybackStatus::Stopped
+                            && !self.model.queue.is_empty()
+                        {
+                            self.start_playing_index(self.model.queue_index, cx.now);
+                        }
                     }
-                }
-                MediaCommand::Pause => self.audio.pause(),
-                MediaCommand::Next => self.advance_track(1, cx.now),
-                MediaCommand::Previous => self.advance_track(-1, cx.now),
-                MediaCommand::Seek(secs) => self.audio.seek(secs),
-                MediaCommand::SkipTo(idx) => {
-                    if idx < self.model.queue.len() {
-                        self.start_playing_index(idx, cx.now);
+                    MediaCommand::Pause => self.audio.pause(),
+                    MediaCommand::Next => self.advance_track(1, cx.now),
+                    MediaCommand::Previous => self.advance_track(-1, cx.now),
+                    MediaCommand::Seek(secs) => self.audio.seek(secs),
+                    MediaCommand::SkipTo(idx) => {
+                        if idx < self.model.queue.len() {
+                            self.start_playing_index(idx, cx.now);
+                        }
                     }
+                    MediaCommand::Stop => self.audio.stop(),
                 }
-                MediaCommand::Stop => self.audio.stop(),
+                self.sync_media_session(true);
+                redraw = true;
             }
-            self.sync_media_session(true);
-            redraw = true;
-        }
 
-        // Periodic media position sync (~every 4s while playing)
-        if self.media_state() == MediaState::Playing
-            && self.last_media_sync.elapsed() >= Duration::from_secs(4)
-        {
-            self.sync_media_session(false);
+            // Periodic media position sync (~every 4s while playing)
+            if self.media_state() == MediaState::Playing
+                && self.last_media_sync.elapsed() >= Duration::from_secs(4)
+            {
+                self.sync_media_session(false);
+            }
         }
 
         // 4. Drain background worker messages
@@ -1272,6 +1294,16 @@ impl App for CloudWaveApp {
                     ed.commit(ch);
                 }
             }
+            Msg::CommitRawSyllable => {
+                if let Some(ed) = &mut self.model.search_editor {
+                    ed.commit_raw_syllable();
+                }
+            }
+            Msg::ClearSearchInput => {
+                if let Some(ed) = &mut self.model.search_editor {
+                    ed.clear_all();
+                }
+            }
             Msg::PinyinPage(delta) => {
                 if let Some(ed) = &mut self.model.search_editor {
                     let total = ed.candidates(self.dict.as_ref()).len();
@@ -1281,9 +1313,7 @@ impl App for CloudWaveApp {
             }
             Msg::ToggleChineseIme => {
                 if let Some(ed) = &mut self.model.search_editor {
-                    ed.chinese = !ed.chinese;
-                    ed.syllable.clear();
-                    ed.page = 0;
+                    ed.toggle_mode();
                 }
             }
             Msg::SelectSearchKind(k) => {
@@ -1316,6 +1346,15 @@ impl App for CloudWaveApp {
                     self.start_playing_index(self.model.queue_index, cx.now);
                 }
             }
+            Msg::AdjustQuality(delta) => {
+                let idx = AudioQuality::ALL
+                    .iter()
+                    .position(|&q| q == self.model.settings.quality)
+                    .unwrap_or(1);
+                let next = (idx as i64 + delta as i64).rem_euclid(AudioQuality::ALL.len() as i64) as usize;
+                self.model.settings.quality = AudioQuality::ALL[next];
+                self.state_dirty = true;
+            }
             Msg::OpenSleepPicker => {
                 self.model.overlay = Some(Overlay::SleepPicker);
             }
@@ -1337,6 +1376,17 @@ impl App for CloudWaveApp {
                     cx.now,
                 );
             }
+            Msg::AdjustSleep(delta) => {
+                let options = [None, Some(15), Some(30), Some(60)];
+                let idx = options
+                    .iter()
+                    .position(|&m| m == self.model.sleep_minutes_selected)
+                    .unwrap_or(0);
+                let next = (idx as i64 + delta as i64).rem_euclid(options.len() as i64) as usize;
+                let mins = options[next];
+                self.model.sleep_minutes_selected = mins;
+                self.model.sleep_until = mins.map(|m| Instant::now() + Duration::from_secs(m * 60));
+            }
             Msg::OpenThemePicker => {
                 self.model.overlay = Some(Overlay::ThemePicker);
             }
@@ -1345,10 +1395,33 @@ impl App for CloudWaveApp {
                 self.model.overlay = None;
                 self.state_dirty = true;
             }
+            Msg::AdjustTheme(delta) => {
+                let idx = ThemeKind::ALL
+                    .iter()
+                    .position(|&t| t == self.model.settings.theme)
+                    .unwrap_or(0);
+                let next = (idx as i64 + delta as i64).rem_euclid(ThemeKind::ALL.len() as i64) as usize;
+                self.model.settings.theme = ThemeKind::ALL[next];
+                self.state_dirty = true;
+            }
             Msg::CycleVisualizer => {
                 self.model.settings.visualizer = self.model.settings.visualizer.next();
                 self.state_dirty = true;
                 self.show_toast(self.model.settings.visualizer.label(eng), cx.now);
+            }
+            Msg::AdjustVisualizer(delta) => {
+                let all = [
+                    VisualizerKind::SpectrumBars,
+                    VisualizerKind::MirrorWave,
+                    VisualizerKind::VinylPulse,
+                ];
+                let idx = all
+                    .iter()
+                    .position(|&v| v == self.model.settings.visualizer)
+                    .unwrap_or(0);
+                let next = (idx as i64 + delta as i64).rem_euclid(all.len() as i64) as usize;
+                self.model.settings.visualizer = all[next];
+                self.state_dirty = true;
             }
             Msg::ToggleTranslation => {
                 self.model.settings.show_translation = !self.model.settings.show_translation;
@@ -1359,15 +1432,38 @@ impl App for CloudWaveApp {
                     !self.model.settings.dynamic_cover_accent;
                 self.state_dirty = true;
             }
+            Msg::ToggleBackgroundAudio => {
+                self.model.settings.background_audio = !self.model.settings.background_audio;
+                self.sync_media_session(true);
+                self.save_state_now();
+                self.show_toast(
+                    if self.model.settings.background_audio {
+                        if eng {
+                            "Background audio enabled"
+                        } else {
+                            "已开启系统后台播放"
+                        }
+                    } else if eng {
+                        "Background audio disabled"
+                    } else {
+                        "已关闭系统后台播放"
+                    },
+                    cx.now,
+                );
+            }
             Msg::CycleCacheLimit => {
-                let next = match self.model.settings.cache_limit_mb {
-                    256 => 512,
-                    512 => 1024,
-                    1024 => 2048,
-                    _ => 256,
-                };
-                self.model.settings.cache_limit_mb = next;
-                self.audio_cache.set_limit_mb(next);
+                self.update(Msg::AdjustCacheLimit(1), cx);
+            }
+            Msg::AdjustCacheLimit(delta) => {
+                let opts = [256u64, 512, 1024, 2048];
+                let idx = opts
+                    .iter()
+                    .position(|&v| v == self.model.settings.cache_limit_mb)
+                    .unwrap_or(1);
+                let next = (idx as i64 + delta as i64).rem_euclid(opts.len() as i64) as usize;
+                let next_val = opts[next];
+                self.model.settings.cache_limit_mb = next_val;
+                self.audio_cache.set_limit_mb(next_val);
                 self.state_dirty = true;
             }
             Msg::ClearCache => {
@@ -1381,6 +1477,16 @@ impl App for CloudWaveApp {
             }
             Msg::CycleLanguage => {
                 self.model.settings.lang = self.model.settings.lang.next();
+                self.state_dirty = true;
+            }
+            Msg::AdjustLanguage(delta) => {
+                let all = [LangPref::Auto, LangPref::ZhCn, LangPref::En];
+                let idx = all
+                    .iter()
+                    .position(|&l| l == self.model.settings.lang)
+                    .unwrap_or(0);
+                let next = (idx as i64 + delta as i64).rem_euclid(all.len() as i64) as usize;
+                self.model.settings.lang = all[next];
                 self.state_dirty = true;
             }
             Msg::Logout => {

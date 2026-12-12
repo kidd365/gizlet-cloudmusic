@@ -81,6 +81,7 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         .trailing(Trailing::Choice(
             model.settings.quality.label(english).into(),
         ))
+        .on_adjust(Msg::AdjustQuality)
         .on_press(Msg::OpenQualityPicker),
     );
     col = col.child(
@@ -91,6 +92,7 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         })
         .icon(Icon::Storage)
         .trailing(Trailing::Choice(format!("{} MB", model.settings.cache_limit_mb)))
+        .on_adjust(Msg::AdjustCacheLimit)
         .on_press(Msg::CycleCacheLimit),
     );
     let used_mb = model.cache_bytes as f64 / (1024.0 * 1024.0);
@@ -121,6 +123,7 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
             .trailing(Trailing::Choice(
                 model.settings.theme.label(english).into(),
             ))
+            .on_adjust(Msg::AdjustTheme)
             .on_press(Msg::OpenThemePicker),
     );
     col = col.child(
@@ -133,6 +136,7 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         .trailing(Trailing::Choice(
             model.settings.visualizer.label(english).into(),
         ))
+        .on_adjust(Msg::AdjustVisualizer)
         .on_press(Msg::CycleVisualizer),
     );
     col = col.child(
@@ -182,36 +186,44 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         list_row(if english { "Sleep Timer" } else { "定时关闭" })
             .icon(Icon::Clock)
             .trailing(Trailing::Choice(sleep_val))
+            .on_adjust(Msg::AdjustSleep)
             .on_press(Msg::OpenSleepPicker),
     );
     col = col.child(
         list_row(if english { "Language" } else { "界面语言" })
             .icon(Icon::Globe)
             .trailing(Trailing::Choice(model.settings.lang.label(english).into()))
+            .on_adjust(Msg::AdjustLanguage)
             .on_press(Msg::CycleLanguage),
     );
     let bg_ready = rayui::media::available();
+    let bg_detail = if !model.settings.background_audio {
+        if english {
+            "Disabled: audio stops when leaving or returning Home"
+        } else {
+            "已关闭：切回主页或退出时将停止后台播放"
+        }
+    } else if bg_ready {
+        if english {
+            "Active: press FN and choose Keep Playing in Background"
+        } else {
+            "已开启：播放时按 FN 键可选择「回主页，继续播放」"
+        }
+    } else if english {
+        "Enabled (full background media session active on Gizlet OS)"
+    } else {
+        "已开启（掌机端 Gizlet OS 上按 FN 键可后台继续播放）"
+    };
     col = col.child(
         list_row(if english {
-            "Gizlet Background Audio"
+            "Background Audio"
         } else {
-            "Gizlet 全局后台播放"
+            "系统后台播放"
         })
         .icon(Icon::Chip)
-        .detail(if bg_ready {
-            if english {
-                "Active: Press FN -> Keep Playing in Background"
-            } else {
-                "已就绪：播放时按 FN 键可选择「回主页，继续播放」"
-            }
-        } else if english {
-            "Desktop preview mode (full background session runs on Gizlet OS)"
-        } else {
-            "桌面预览模式（完整后台媒体会话在 Gizlet OS 掌机端生效）"
-        })
-        .trailing(Trailing::Value(
-            if bg_ready { "ON" } else { "DESKTOP" }.into(),
-        )),
+        .detail(bg_detail)
+        .trailing(Trailing::Switch(model.settings.background_audio))
+        .on_press(Msg::ToggleBackgroundAudio),
     );
 
     col.padding(Insets {

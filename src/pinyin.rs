@@ -1,10 +1,10 @@
 use rayui::keyboard::Key;
 use rayui::prelude::{Keyboard, KeyboardEvent, KeyboardMsg, TextInput};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-pub const CANDIDATE_PAGE_SIZE: usize = 8;
+pub const CANDIDATE_PAGE_SIZE: usize = 7;
 
 pub struct Dictionary(HashMap<String, Vec<char>>);
 
@@ -44,8 +44,42 @@ impl Dictionary {
         Ok(Self(syllables))
     }
 
-    pub fn lookup(&self, syllable: &str) -> &[char] {
-        self.0.get(syllable).map_or(&[], Vec::as_slice)
+    #[cfg(test)]
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let map = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.chars().collect()))
+            .collect();
+        Self(map)
+    }
+
+    pub fn lookup_candidates(&self, syllable: &str) -> Vec<char> {
+        if syllable.is_empty() {
+            return Vec::new();
+        }
+        if let Some(exact) = self.0.get(syllable) {
+            return exact.clone();
+        }
+        let mut matches: Vec<(&String, &Vec<char>)> = self
+            .0
+            .iter()
+            .filter(|(k, _)| k.starts_with(syllable))
+            .collect();
+        matches.sort_by(|(a, _), (b, _)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+
+        let mut out = Vec::with_capacity(48);
+        let mut seen = HashSet::new();
+        for (_, chars) in matches.into_iter().take(8) {
+            for &ch in chars.iter().take(12) {
+                if seen.insert(ch) {
+                    out.push(ch);
+                    if out.len() >= 48 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -66,10 +100,35 @@ impl SearchEditor {
         }
     }
 
-    pub fn candidates<'a>(&self, dict: Option<&'a Dictionary>) -> &'a [char] {
+    pub fn candidates(&self, dict: Option<&Dictionary>) -> Vec<char> {
         dict.filter(|_| self.chinese)
-            .map(|d| d.lookup(&self.syllable))
-            .unwrap_or(&[])
+            .map(|d| d.lookup_candidates(&self.syllable))
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_mode(&mut self) {
+        if self.chinese && !self.syllable.is_empty() {
+            self.commit_raw_syllable();
+        }
+        self.chinese = !self.chinese;
+        self.keys.symbols = false;
+        self.keys.shift = false;
+        self.syllable.clear();
+        self.page = 0;
+    }
+
+    pub fn commit_raw_syllable(&mut self) {
+        let raw = std::mem::take(&mut self.syllable);
+        for ch in raw.chars() {
+            self.keys.type_char(ch);
+        }
+        self.page = 0;
+    }
+
+    pub fn clear_all(&mut self) {
+        self.keys.text.clear();
+        self.syllable.clear();
+        self.page = 0;
     }
 
     pub fn handle(
@@ -87,30 +146,68 @@ impl SearchEditor {
                 }
                 None
             }
-            KeyboardMsg::Back
-            | KeyboardMsg::Key(Key::Backspace)
-            | KeyboardMsg::Text(TextInput::Backspace)
-                if self.syllable.pop().is_some() =>
-            {
-                self.page = 0;
-                None
-            }
-            KeyboardMsg::Text(TextInput::Submit) if !self.syllable.is_empty() => {
-                if let Some(ch) = self
-                    .candidates(dict)
-                    .get(self.page * CANDIDATE_PAGE_SIZE)
-                    .copied()
-                {
-                    self.commit(ch);
+            KeyboardMsg::Key(Key::Shift) => {
+                if self.keys.symbols {
+                    self.keys.symbols = false;
+                    self.keys.shift = false;
+                } else if self.chinese {
+                    self.toggle_mode();
+                } else {
+                    self.keys.shift = !self.keys.shift;
                 }
                 None
             }
-            KeyboardMsg::Key(Key::Done) if !self.syllable.is_empty() => None,
-            KeyboardMsg::Key(Key::Shift) => {
-                self.chinese = !self.chinese;
-                self.syllable.clear();
-                self.page = 0;
+            KeyboardMsg::Key(Key::Symbols) => {
+                if !self.syllable.is_empty() {
+                    self.commit_raw_syllable();
+                }
+                self.keys.symbols = !self.keys.symbols;
+                self.keys.shift = false;
                 None
+            }
+            KeyboardMsg::Key(Key::Space) => {
+                if self.chinese && !self.syllable.is_empty() {
+                    let cands = self.candidates(dict);
+                    if let Some(&ch) = cands.get(self.page * CANDIDATE_PAGE_SIZE) {
+                        self.commit(ch);
+                    } else {
+                        self.commit_raw_syllable();
+                    }
+                } else {
+                    self.keys.type_char(' ');
+                }
+                None
+            }
+            KeyboardMsg::Key(Key::Backspace) | KeyboardMsg::Text(TextInput::Backspace) => {
+                if self.syllable.pop().is_some() {
+                    self.page = 0;
+                } else {
+                    self.keys.text.pop();
+                }
+                None
+            }
+            KeyboardMsg::Back => {
+                if self.syllable.pop().is_some() {
+                    self.page = 0;
+                    None
+                } else {
+                    Some(KeyboardEvent::Cancel)
+                }
+            }
+            KeyboardMsg::Key(Key::Done) | KeyboardMsg::Text(TextInput::Submit) => {
+                if !self.syllable.is_empty() {
+                    if self.chinese {
+                        let cands = self.candidates(dict);
+                        if let Some(&ch) = cands.get(self.page * CANDIDATE_PAGE_SIZE) {
+                            self.commit(ch);
+                        } else {
+                            self.commit_raw_syllable();
+                        }
+                    } else {
+                        self.commit_raw_syllable();
+                    }
+                }
+                Some(KeyboardEvent::Submit(self.keys.text.clone()))
             }
             other => self.keys.update(other),
         }
@@ -120,5 +217,94 @@ impl SearchEditor {
         self.keys.type_char(ch);
         self.syllable.clear();
         self.page = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinyin_exact_and_prefix_candidates_and_commit() {
+        let dict = Dictionary::from_pairs(&[
+            ("zhou", "周洲州舟"),
+            ("zhong", "中钟重众"),
+            ("jie", "杰姐接节"),
+        ]);
+        let mut ed = SearchEditor::new(String::new(), true);
+        for ch in ['z', 'h'] {
+            ed.handle(KeyboardMsg::Key(Key::Char(ch)), Some(&dict));
+        }
+        assert_eq!(ed.syllable, "zh");
+        let prefix = ed.candidates(Some(&dict));
+        assert!(prefix.contains(&'周') && prefix.contains(&'中'));
+
+        for ch in ['o', 'u'] {
+            ed.handle(KeyboardMsg::Key(Key::Char(ch)), Some(&dict));
+        }
+        let exact = ed.candidates(Some(&dict));
+        assert_eq!(exact[0], '周');
+
+        // Space commits first candidate
+        ed.handle(KeyboardMsg::Key(Key::Space), Some(&dict));
+        assert_eq!(ed.keys.text, "周");
+        assert!(ed.syllable.is_empty());
+
+        // Direct candidate commit
+        for ch in ['j', 'i', 'e'] {
+            ed.handle(KeyboardMsg::Key(Key::Char(ch)), Some(&dict));
+        }
+        let jie_cands = ed.candidates(Some(&dict));
+        ed.commit(jie_cands[0]);
+        assert_eq!(ed.keys.text, "周杰");
+    }
+
+    #[test]
+    fn english_mode_lowercase_uppercase_and_symbols() {
+        let dict = Dictionary::from_pairs(&[("jay", "嗯")]);
+        let mut ed = SearchEditor::new(String::new(), true);
+
+        // Shift in Chinese mode switches to English cleanly
+        ed.handle(KeyboardMsg::Key(Key::Shift), Some(&dict));
+        assert!(!ed.chinese);
+
+        // Shift in English mode toggles uppercase for next letter
+        ed.handle(KeyboardMsg::Key(Key::Shift), Some(&dict));
+        assert!(ed.keys.shift);
+        for row in ed.keys.rows() {
+            if let Some(Key::Char(c)) = row.iter().find(|k| matches!(k, Key::Char('J'))) {
+                ed.handle(KeyboardMsg::Key(Key::Char(*c)), Some(&dict));
+                break;
+            }
+        }
+        assert!(!ed.keys.shift);
+        ed.handle(KeyboardMsg::Key(Key::Char('a')), Some(&dict));
+        ed.handle(KeyboardMsg::Key(Key::Char('y')), Some(&dict));
+        ed.handle(KeyboardMsg::Key(Key::Space), Some(&dict));
+        ed.handle(KeyboardMsg::Key(Key::Symbols), Some(&dict));
+        ed.handle(KeyboardMsg::Key(Key::Char('!')), Some(&dict));
+
+        let ev = ed.handle(KeyboardMsg::Key(Key::Done), Some(&dict));
+        assert_eq!(ev, Some(KeyboardEvent::Submit("Jay !".into())));
+    }
+
+    #[test]
+    fn shift_flushes_pending_syllable_when_switching_to_english() {
+        let mut ed = SearchEditor::new(String::new(), true);
+        for ch in ['t', 'a', 'y'] {
+            ed.handle(KeyboardMsg::Key(Key::Char(ch)), None);
+        }
+        ed.toggle_mode();
+        assert!(!ed.chinese);
+        assert_eq!(ed.keys.text, "tay");
+        assert!(ed.syllable.is_empty());
+    }
+
+    #[test]
+    fn back_cancels_when_syllable_empty_without_deleting_text() {
+        let mut ed = SearchEditor::new("周杰伦".into(), true);
+        let ev = ed.handle(KeyboardMsg::Back, None);
+        assert_eq!(ev, Some(KeyboardEvent::Cancel));
+        assert_eq!(ed.keys.text, "周杰伦");
     }
 }

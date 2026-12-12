@@ -12,6 +12,7 @@ use crate::pinyin::{Dictionary, CANDIDATE_PAGE_SIZE};
 use crate::state::{MainTab, Msg, Overlay, SubPage, UiModel};
 use crate::store::ThemeKind;
 use rayui::ffi::Color;
+use rayui::keyboard::Key;
 use rayui::prelude::*;
 use std::sync::Arc;
 
@@ -545,6 +546,15 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                     if english { "QR Login" } else { "扫码登录账号" },
                     Msg::OpenQrLogin,
                 )
+                .item(
+                    Icon::Network,
+                    if english {
+                        "Phone Companion"
+                    } else {
+                        "局域网手机助手"
+                    },
+                    Msg::OpenCompanion,
+                )
                 .on_back(Msg::CloseOverlay);
             if model.queue.get(model.queue_index).is_some() {
                 m = m.item(
@@ -642,73 +652,271 @@ fn build_search_keyboard(
     english: bool,
 ) -> Element<Msg> {
     let candidates = ed.candidates(dict);
-    let page_start = ed.page * CANDIDATE_PAGE_SIZE;
+    let total_cands = candidates.len();
+    let max_page = total_cands.saturating_sub(1) / CANDIDATE_PAGE_SIZE;
+    let page = ed.page.min(max_page);
     let page_chars: Vec<char> = candidates
         .iter()
-        .skip(page_start)
+        .skip(page * CANDIDATE_PAGE_SIZE)
         .take(CANDIDATE_PAGE_SIZE)
         .copied()
         .collect();
 
-    let mut cand_row = row::<Msg>([
-        button(if ed.chinese { "拼音" } else { "EN" })
-            .button_style(if ed.chinese {
-                ButtonStyle::Filled
-            } else {
-                ButtonStyle::Outlined
-            })
-            .on_press(Msg::ToggleChineseIme),
-        text(if ed.syllable.is_empty() {
-            if ed.chinese {
-                if english { "[pinyin]" } else { "[输入拼音]" }
-            } else {
-                ""
-            }
-        } else {
-            &ed.syllable
-        })
-        .style(Type::BodyStrong)
-        .role(Role::Primary),
+    let preview_text = if ed.syllable.is_empty() {
+        ed.keys.text.clone()
+    } else {
+        format!("{}[{}]", ed.keys.text, ed.syllable)
+    };
+    let placeholder = if english {
+        "Type song, artist, or playlist..."
+    } else {
+        "输入歌名、歌手或歌单关键词..."
+    };
+
+    let del_hint = if english { "Delete" } else { "退格" };
+
+    let mode_btn = button(if ed.chinese {
+        if english { "Pinyin" } else { "拼音" }
+    } else {
+        "ABC"
+    })
+    .button_style(if ed.chinese {
+        ButtonStyle::Filled
+    } else {
+        ButtonStyle::Tonal
+    })
+    .key("kb_mode")
+    .on_press(Msg::ToggleChineseIme)
+    .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint);
+
+    let clear_btn = button(if english { "Clear" } else { "清空" })
+        .button_style(ButtonStyle::Outlined)
+        .disabled(ed.keys.text.is_empty() && ed.syllable.is_empty())
+        .key("kb_clear")
+        .on_press(Msg::ClearSearchInput)
+        .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint);
+
+    let phone_btn = button(if english { "Phone" } else { "手机" })
+        .icon(Icon::Network)
+        .button_style(ButtonStyle::Tonal)
+        .key("kb_phone")
+        .on_press(Msg::OpenCompanion)
+        .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint);
+
+    let top_preview = row([
+        field(preview_text, placeholder).fill_width(),
+        mode_btn,
+        clear_btn,
+        phone_btn,
     ])
     .gap(8.0)
     .align(Align::Center)
     .fill_width();
 
-    for ch in page_chars {
-        cand_row = cand_row.child(
-            button(ch.to_string())
-                .button_style(ButtonStyle::Tonal)
-                .on_press(Msg::CommitPinyin(ch)),
-        );
-    }
-    if candidates.len() > CANDIDATE_PAGE_SIZE {
-        cand_row = cand_row
-            .child(
-                button("<")
-                    .button_style(ButtonStyle::Text)
-                    .on_press(Msg::PinyinPage(-1)),
-            )
-            .child(
-                button(">")
-                    .button_style(ButtonStyle::Text)
-                    .on_press(Msg::PinyinPage(1)),
+    let cand_bar: Element<Msg> = if ed.chinese {
+        let mut cand_row = row::<Msg>([]).gap(6.0).align(Align::Center).fill_width();
+        if ed.syllable.is_empty() {
+            cand_row = cand_row.child(
+                text(if english {
+                    "Type Pinyin letters below, then move Up to pick characters (Y: English)"
+                } else {
+                    "输入下方字母拼写音节，方向键「上」选字（按 Y 切换英文）"
+                })
+                .style(Type::Caption)
+                .role(Role::OnSurfaceVariant)
+                .fill_width(),
             );
-    }
-
-    let kb_el = ed.keys.view(Msg::SearchKey);
-    let sheet = column([
+        } else {
+            cand_row = cand_row.child(
+                button(&ed.syllable)
+                    .button_style(ButtonStyle::Outlined)
+                    .key("kb_raw")
+                    .on_press_hint(
+                        Msg::CommitRawSyllable,
+                        if english { "Insert letters" } else { "输入字母" },
+                    )
+                    .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
+            );
+            for (idx, ch) in page_chars.into_iter().enumerate() {
+                cand_row = cand_row.child(
+                    button(ch.to_string())
+                        .button_style(ButtonStyle::Tonal)
+                        .key(("kb_cand", idx))
+                        .on_press_hint(
+                            Msg::CommitPinyin(ch),
+                            if english { "Pick" } else { "选字" },
+                        )
+                        .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
+                );
+            }
+            if total_cands > CANDIDATE_PAGE_SIZE {
+                cand_row = cand_row
+                    .child(
+                        button("<")
+                            .button_style(ButtonStyle::Text)
+                            .key("kb_prev_pg")
+                            .on_press(Msg::PinyinPage(-1))
+                            .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
+                    )
+                    .child(
+                        text(format!("{}/{}", page + 1, max_page + 1))
+                            .style(Type::Caption)
+                            .role(Role::OnSurfaceVariant)
+                            .width(Size::Fit),
+                    )
+                    .child(
+                        button(">")
+                            .button_style(ButtonStyle::Text)
+                            .key("kb_next_pg")
+                            .on_press(Msg::PinyinPage(1))
+                            .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
+                    );
+            }
+        }
         surface([cand_row])
-            .padding(Insets::xy(14.0, 8.0))
-            .radius(14.0)
-            .fill_width(),
-        kb_el,
-    ])
-    .gap(8.0)
-    .fill()
-    .padding(Insets::all(12.0));
+            .role(Role::SurfaceVariant)
+            .padding(Insets::xy(10.0, 6.0))
+            .radius(12.0)
+            .fill_width()
+    } else {
+        surface([row([text(if english {
+            "English Mode · Shift: CAPS · #+=: Symbols · Y: Switch to Pinyin"
+        } else {
+            "英文输入模式 · Shift 切换大小写 · #+= 符号 · 按 Y 切换拼音"
+        })
+        .style(Type::Caption)
+        .role(Role::OnSurfaceVariant)
+        .fill_width()])
+        .align(Align::Center)
+        .fill_width()])
+        .role(Role::SurfaceVariant)
+        .padding(Insets::xy(12.0, 8.0))
+        .radius(12.0)
+        .fill_width()
+    };
 
-    stack([Element::new(rayui::element::Widget::Scrim).fill(), sheet])
-        .fill()
-        .modal()
-        .on_back(Msg::CloseOverlay)
+    let has_cands = !candidates.is_empty();
+    let key_rows: Vec<Element<Msg>> = ed
+        .keys
+        .rows()
+        .into_iter()
+        .enumerate()
+        .map(|(r_idx, keys_row)| {
+            let cells: Vec<Element<Msg>> = keys_row
+                .into_iter()
+                .enumerate()
+                .map(|(c_idx, k)| {
+                    let label = match k {
+                        Key::Char(ch) => ch.to_string(),
+                        Key::Shift => {
+                            if ed.keys.symbols {
+                                "ABC".to_string()
+                            } else if ed.chinese {
+                                if english { "EN" } else { "转英文" }.to_string()
+                            } else if ed.keys.shift {
+                                if english { "abc" } else { "小写" }.to_string()
+                            } else if english {
+                                "ABC".to_string()
+                            } else {
+                                "大写".to_string()
+                            }
+                        }
+                        Key::Symbols => {
+                            if ed.keys.symbols {
+                                "ABC".to_string()
+                            } else {
+                                "#+=".to_string()
+                            }
+                        }
+                        Key::Space => {
+                            if ed.chinese && !ed.syllable.is_empty() && has_cands {
+                                if english { "Pick 1st" } else { "选首字" }.to_string()
+                            } else if english {
+                                "Space".to_string()
+                            } else {
+                                "空格".to_string()
+                            }
+                        }
+                        Key::Backspace => {
+                            if english { "Del" } else { "退格" }.to_string()
+                        }
+                        Key::Done => {
+                            if english { "Search" } else { "搜索" }.to_string()
+                        }
+                    };
+                    let bstyle = if k == Key::Done || (k == Key::Shift && !ed.chinese && ed.keys.shift)
+                    {
+                        ButtonStyle::Filled
+                    } else {
+                        ButtonStyle::Tonal
+                    };
+                    let mut btn = button(label)
+                        .button_style(bstyle)
+                        .width(Size::Fill(k.width()))
+                        .height(Size::Fixed(46.0))
+                        .key(("kb_key", r_idx, c_idx))
+                        .on_press(Msg::SearchKey(KeyboardMsg::Key(k)))
+                        .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint);
+                    if r_idx == 1 && c_idx == 0 {
+                        btn = btn.autofocus();
+                    }
+                    btn
+                })
+                .collect();
+            row(cells).gap(6.0).fill_width()
+        })
+        .collect();
+
+    let hint_bar = row([
+        text(if english {
+            "L/R: Page · Y: Pinyin/EN · X: Del · Start: Search · B: Close"
+        } else {
+            "L/R 候选翻页 · Y 切换中英文 · X 退格 · START 搜索 · B 关闭"
+        })
+        .style(Type::Caption)
+        .role(Role::Faint),
+    ])
+    .justify(Justify::Center)
+    .fill_width();
+
+    let sheet = surface([
+        top_preview,
+        cand_bar,
+        column(key_rows).gap(6.0).fill_width(),
+        hint_bar,
+    ])
+    .role(Role::Surface)
+    .radius(24.0)
+    .elevation(3)
+    .gap(8.0)
+    .fill_width()
+    .padding(Insets::xy(20.0, 14.0));
+
+    let scrim = Element::new(rayui::element::Widget::Scrim).fill();
+
+    stack([
+        scrim,
+        column([sheet])
+            .fill()
+            .justify(Justify::End)
+            .padding(Insets::all(12.0)),
+    ])
+    .fill()
+    .modal()
+    .appear()
+    .key("search_keyboard_modal")
+    .on_text(|t| Msg::SearchKey(KeyboardMsg::Text(t)))
+    .on_back_hint(
+        Msg::SearchKey(KeyboardMsg::Back),
+        if english { "Delete / Close" } else { "删字 / 关闭" },
+    )
+    .on_tertiary(
+        Msg::ToggleChineseIme,
+        if english { "CN/EN" } else { "中/英" },
+    )
+    .on_menu(
+        Msg::SearchKey(KeyboardMsg::Key(Key::Done)),
+        if english { "Search" } else { "搜索" },
+    )
+    .on_page(Msg::PinyinPage)
 }

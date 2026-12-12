@@ -10,9 +10,9 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
 
     let query_label = if model.search_query.is_empty() {
         if english {
-            "Search songs, artists, playlists (A: Keyboard · Start: Phone Push)"
+            "Search songs, artists, playlists (A: Keyboard)"
         } else {
-            "搜索歌曲、歌手或歌单（A 打开拼音键盘 · Start 手机传词）"
+            "搜索歌曲、歌手或歌单（A 打开中英文键盘）"
         }
         .to_string()
     } else {
