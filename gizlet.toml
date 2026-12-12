@@ -1,0 +1,82 @@
+id = "io.github.kidd365.cloudmusic"
+name = "云音"
+version = "0.1.0"
+description = "Stream NetEase Cloud Music on your Gizlet handheld with VIP QR login, synced lyrics, spectrum visualizer, cloud drive, and native background playback."
+runtime = 1
+color = "#E8284A"
+kind = "app"
+category = "app"
+subcategories = ["media"]
+background = ["audio"]
+license = "MIT"
+icon = "store/icon.png"
+cover = "store/cover.png"
+screenshots = [
+  "store/screenshots/01-discover.png",
+  "store/screenshots/02-now-playing.png",
+  "store/screenshots/03-search.png",
+  "store/screenshots/04-library.png",
+  "store/screenshots/05-settings.png",
+]
+
+[names]
+zh-CN = "云音"
+en = "CloudWave"
+
+[descriptions]
+zh-CN = "专为掌机打造的网易云音乐播放器，支持黑胶 VIP 扫码登录、全局后台听歌、实时音频频谱、双语歌词、每日推荐、私人漫游与云盘缓存。"
+en = "Stream NetEase Cloud Music on your handheld with VIP QR login, native background playback, live spectrum visualizer, synced lyrics, Daily 30, and Cloud Drive."
+
+[about]
+en = "store/about.en.md"
+zh-CN = "store/about.zh-CN.md"
+
+[[controls]]
+button = "dpad"
+action = "Move focus; Left/Right seeks 10s on Now Playing"
+actions = { zh-CN = "移动焦点；播放页左右快退/快进 10 秒" }
+
+[[controls]]
+button = "a"
+action = "Confirm selection or play/pause"
+actions = { zh-CN = "确认选择，或播放/暂停当前歌曲" }
+
+[[controls]]
+button = "b"
+action = "Go back or return to previous page"
+actions = { zh-CN = "返回上一页或退出弹窗" }
+
+[[controls]]
+button = "x"
+action = "Like track, refresh, or open quick quality"
+actions = { zh-CN = "红心喜欢当前曲目、切换音质或刷新列表" }
+
+[[controls]]
+button = "y"
+action = "Next track or switch lyrics/queue/comments view"
+actions = { zh-CN = "播放页切换歌词/队列/热评，或快速播放" }
+
+[[controls]]
+button = "l"
+action = "Previous tab or previous track"
+actions = { zh-CN = "切换到上一个标签页" }
+
+[[controls]]
+button = "r"
+action = "Next tab or next track"
+actions = { zh-CN = "切换到下一个标签页" }
+
+[[controls]]
+button = "start"
+action = "Open player menu, QR login, or phone push"
+actions = { zh-CN = "打开播放菜单、扫码登录或手机传词" }
+
+[[controls]]
+button = "select"
+action = "Jump directly to Now Playing stage"
+actions = { zh-CN = "一键直达全屏正在播放舞台" }
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/gizlet-cloudmusic"

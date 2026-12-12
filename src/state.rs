@@ -1,0 +1,307 @@
+use crate::ncm::models::{
+    AlbumSummary, ArtistSummary, AudioQuality, CommentItem, HotSearchItem, LyricLine, PlayMode,
+    PlaylistDetail, PlaylistSummary, QrPollState, SearchKind, SearchResults, SongStreamInfo,
+    Track, UserProfile,
+};
+use crate::pinyin::SearchEditor;
+use crate::store::{AppSettings, ThemeKind};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MainTab {
+    Discover = 0,
+    Search = 1,
+    Library = 2,
+    Playing = 3,
+    Settings = 4,
+}
+
+impl MainTab {
+    pub const ALL: [MainTab; 5] = [
+        MainTab::Discover,
+        MainTab::Search,
+        MainTab::Library,
+        MainTab::Playing,
+        MainTab::Settings,
+    ];
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(MainTab::Discover)
+    }
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (MainTab::Discover, true) => "Discover",
+            (MainTab::Discover, false) => "发现",
+            (MainTab::Search, true) => "Search",
+            (MainTab::Search, false) => "搜索",
+            (MainTab::Library, true) => "Library",
+            (MainTab::Library, false) => "曲库",
+            (MainTab::Playing, true) => "Playing",
+            (MainTab::Playing, false) => "播放",
+            (MainTab::Settings, true) => "Settings",
+            (MainTab::Settings, false) => "设置",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayingRightView {
+    Lyrics,
+    Queue,
+    Comments,
+}
+
+impl PlayingRightView {
+    pub fn next(self) -> Self {
+        match self {
+            PlayingRightView::Lyrics => PlayingRightView::Queue,
+            PlayingRightView::Queue => PlayingRightView::Comments,
+            PlayingRightView::Comments => PlayingRightView::Lyrics,
+        }
+    }
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (PlayingRightView::Lyrics, true) => "Lyrics",
+            (PlayingRightView::Lyrics, false) => "歌词",
+            (PlayingRightView::Queue, true) => "Queue",
+            (PlayingRightView::Queue, false) => "队列",
+            (PlayingRightView::Comments, true) => "Comments",
+            (PlayingRightView::Comments, false) => "热评",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SubPage {
+    Playlist(PlaylistDetail),
+    Album(AlbumSummary, Vec<Track>),
+    Artist(ArtistSummary, Vec<Track>),
+    DailySongs(Vec<Track>),
+    CloudDrive(Vec<Track>),
+    RecentPlays(Vec<Track>),
+    OfflineCache,
+}
+
+impl SubPage {
+    pub fn title(&self, english: bool) -> String {
+        match self {
+            SubPage::Playlist(d) => d.summary.name.clone(),
+            SubPage::Album(a, _) => a.name.clone(),
+            SubPage::Artist(a, _) => a.name.clone(),
+            SubPage::DailySongs(_) => {
+                if english {
+                    "Daily 30".into()
+                } else {
+                    "每日推荐".into()
+                }
+            }
+            SubPage::CloudDrive(_) => {
+                if english {
+                    "Music Cloud Drive".into()
+                } else {
+                    "音乐云盘".into()
+                }
+            }
+            SubPage::RecentPlays(_) => {
+                if english {
+                    "Recently Played".into()
+                } else {
+                    "最近播放".into()
+                }
+            }
+            SubPage::OfflineCache => {
+                if english {
+                    "Offline Cache".into()
+                } else {
+                    "离线缓存".into()
+                }
+            }
+        }
+    }
+
+    pub fn tracks(&self) -> Option<&[Track]> {
+        match self {
+            SubPage::Playlist(d) => Some(&d.tracks),
+            SubPage::Album(_, t)
+            | SubPage::Artist(_, t)
+            | SubPage::DailySongs(t)
+            | SubPage::CloudDrive(t)
+            | SubPage::RecentPlays(t) => Some(t),
+            SubPage::OfflineCache => None,
+        }
+    }
+}
+
+pub enum Overlay {
+    QrLogin {
+        key: String,
+        png_path: PathBuf,
+        status_text: String,
+        expired: bool,
+    },
+    Companion {
+        url: String,
+        png_path: PathBuf,
+        status_text: String,
+    },
+    PlayerMenu,
+    QualityPicker,
+    SleepPicker,
+    ThemePicker,
+    SearchKeyboard,
+}
+
+pub enum WorkerMsg {
+    DiscoverLoaded {
+        personalized: Vec<PlaylistSummary>,
+        toplists: Vec<PlaylistSummary>,
+        daily_playlists: Vec<PlaylistSummary>,
+        hot_search: Vec<HotSearchItem>,
+    },
+    ProfileLoaded {
+        profile: Option<UserProfile>,
+        created: Vec<PlaylistSummary>,
+        subscribed: Vec<PlaylistSummary>,
+        liked_ids: Vec<u64>,
+    },
+    SubPageLoaded(Result<SubPage, String>),
+    SearchLoaded {
+        query: String,
+        kind: SearchKind,
+        res: Result<SearchResults, String>,
+    },
+    PersonalFmLoaded(Result<Vec<Track>, String>),
+    StreamResolved {
+        track_id: u64,
+        quality: AudioQuality,
+        res: Result<SongStreamInfo, String>,
+    },
+    LyricsLoaded {
+        track_id: u64,
+        lines: Vec<LyricLine>,
+    },
+    CommentsLoaded {
+        track_id: u64,
+        comments: Vec<CommentItem>,
+    },
+    QrKeyReady(Result<(String, String), String>),
+    QrPolled(String, Result<QrPollState, String>),
+    LikeToggled {
+        track_id: u64,
+        liked: bool,
+        ok: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    SelectTab(usize),
+    PopSubPage,
+    OpenPlaylist(u64),
+    OpenAlbum(u64),
+    OpenArtist(u64),
+    OpenDailySongs,
+    OpenPersonalFm,
+    OpenCloudDrive,
+    OpenRecentPlays,
+    OpenOfflineCache,
+    OpenLikedPlaylist,
+    RefreshDiscover,
+    CarouselSelect(usize),
+
+    // Playback & Queue
+    PlayTrackAt(Vec<Track>, usize),
+    PlaySubPageAll,
+    PlayFromQueue(usize),
+    RemoveFromQueue(usize),
+    TogglePlayPause,
+    NextTrack,
+    PrevTrack,
+    SeekRatio(f32),
+    CyclePlayMode,
+    ToggleLikeCurrent,
+    ToggleLikeTrack(u64),
+    SetPlayingRightView(PlayingRightView),
+    CyclePlayingRightView,
+    JumpToPlaying,
+
+    // Search
+    OpenSearchKeyboard,
+    SearchKey(rayui::keyboard::KeyboardMsg),
+    CommitPinyin(char),
+    PinyinPage(i8),
+    ToggleChineseIme,
+    SelectSearchKind(SearchKind),
+    RunSearch(String),
+    ClearSearchHistory,
+
+    // Account & Overlays
+    OpenQrLogin,
+    RefreshQrLogin,
+    OpenCompanion,
+    CloseOverlay,
+    OpenMenu,
+    OpenQualityPicker,
+    SetQuality(AudioQuality),
+    OpenSleepPicker,
+    SetSleepMinutes(Option<u64>),
+    OpenThemePicker,
+    SetTheme(ThemeKind),
+    CycleVisualizer,
+    ToggleTranslation,
+    ToggleDynamicAccent,
+    CycleCacheLimit,
+    ClearCache,
+    CycleLanguage,
+    Logout,
+    RefreshProfile,
+}
+
+pub struct UiModel {
+    pub tab: MainTab,
+    pub subpages: Vec<SubPage>,
+    pub loading_msg: Option<String>,
+    pub toast_msg: Option<(String, f64)>,
+
+    // Discover
+    pub carousel_idx: usize,
+    pub personalized: Vec<PlaylistSummary>,
+    pub daily_playlists: Vec<PlaylistSummary>,
+    pub toplists: Vec<PlaylistSummary>,
+
+    // Search
+    pub search_query: String,
+    pub search_kind: SearchKind,
+    pub search_results: SearchResults,
+    pub hot_search: Vec<HotSearchItem>,
+    pub search_history: Vec<String>,
+    pub search_editor: Option<SearchEditor>,
+
+    // Account & Library
+    pub profile: Option<UserProfile>,
+    pub created_playlists: Vec<PlaylistSummary>,
+    pub subscribed_playlists: Vec<PlaylistSummary>,
+    pub liked_ids: HashSet<u64>,
+
+    // Playback & Now Playing
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub play_mode: PlayMode,
+    pub is_fm_mode: bool,
+    pub recent_tracks: Vec<Track>,
+    pub lyrics: Vec<LyricLine>,
+    pub comments: Vec<CommentItem>,
+    pub playing_right: PlayingRightView,
+    pub stream_badge: String,
+    pub sleep_until: Option<std::time::Instant>,
+    pub sleep_minutes_selected: Option<u64>,
+
+    // Settings & Overlays
+    pub settings: AppSettings,
+    pub overlay: Option<Overlay>,
+    pub cache_bytes: u64,
+    pub offline_tracks: Vec<Track>,
+}

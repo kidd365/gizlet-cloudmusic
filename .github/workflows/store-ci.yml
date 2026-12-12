@@ -1,0 +1,70 @@
+name: Gizlet CI and Store Release
+
+# Pull requests build and test. Every push to main publishes a development
+# release <version>-dev.<run number> to the Store's dev channel; pushing the tag
+# v<version> on main publishes the stable release. Do not add paths filters.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# A newer push to the same branch or pull request cancels the whole older run.
+concurrency:
+  group: store-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  package:
+    name: Test and package (Gizlet OS)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      # Writes this run's version, such as 0.1.0-dev.1, into the runner's gizlet.toml.
+      - uses: gizlet/.github/.github/actions/version@latest
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential cmake pkg-config libclang-dev libgl1-mesa-dev \
+            libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev \
+            libasound2-dev squashfs-tools
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-unknown-linux-gnu
+      - name: Cache Gizlet OS Runtime 1
+        id: runtime-cache
+        uses: actions/cache@v4
+        with:
+          path: build/gizlet-runtime-1-v0.7.2.sqfs
+          key: gizlet-runtime-1-v0.7.2-b3bfdc4f0072
+      - name: Run unit tests
+        run: ./scripts/dev.sh test
+      - name: Build Gizlet OS package
+        run: ./scripts/dev.sh package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: package
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main'))
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-channels.yml@latest

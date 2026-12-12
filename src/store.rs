@@ -1,0 +1,260 @@
+use crate::ncm::models::{AudioQuality, PlayMode, Track, UserProfile};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ThemeKind {
+    #[default]
+    CrimsonPulse,
+    AcidNeon,
+    VinylGold,
+    MonolithLight,
+}
+
+impl ThemeKind {
+    pub const ALL: [ThemeKind; 4] = [
+        ThemeKind::CrimsonPulse,
+        ThemeKind::AcidNeon,
+        ThemeKind::VinylGold,
+        ThemeKind::MonolithLight,
+    ];
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (ThemeKind::CrimsonPulse, true) => "Crimson Pulse",
+            (ThemeKind::CrimsonPulse, false) => "绯红脉冲",
+            (ThemeKind::AcidNeon, true) => "Acid Neon",
+            (ThemeKind::AcidNeon, false) => "酸性霓虹",
+            (ThemeKind::VinylGold, true) => "Vinyl Gold",
+            (ThemeKind::VinylGold, false) => "黑胶鎏金",
+            (ThemeKind::MonolithLight, true) => "Monolith Light",
+            (ThemeKind::MonolithLight, false) => "极简白昼",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VisualizerKind {
+    #[default]
+    SpectrumBars,
+    MirrorWave,
+    VinylPulse,
+}
+
+impl VisualizerKind {
+    pub fn next(self) -> Self {
+        match self {
+            VisualizerKind::SpectrumBars => VisualizerKind::MirrorWave,
+            VisualizerKind::MirrorWave => VisualizerKind::VinylPulse,
+            VisualizerKind::VinylPulse => VisualizerKind::SpectrumBars,
+        }
+    }
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (VisualizerKind::SpectrumBars, true) => "Neon Bars",
+            (VisualizerKind::SpectrumBars, false) => "霓虹频谱",
+            (VisualizerKind::MirrorWave, true) => "Wave Mirror",
+            (VisualizerKind::MirrorWave, false) => "镜像波形",
+            (VisualizerKind::VinylPulse, true) => "Vinyl Pulse",
+            (VisualizerKind::VinylPulse, false) => "唱片脉冲",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LangPref {
+    #[default]
+    Auto,
+    ZhCn,
+    En,
+}
+
+impl LangPref {
+    pub fn next(self) -> Self {
+        match self {
+            LangPref::Auto => LangPref::ZhCn,
+            LangPref::ZhCn => LangPref::En,
+            LangPref::En => LangPref::Auto,
+        }
+    }
+
+    pub fn is_english(self) -> bool {
+        match self {
+            LangPref::Auto => std::env::var("GIZLET_LANG")
+                .map(|l| !l.to_ascii_lowercase().starts_with("zh"))
+                .unwrap_or(false),
+            LangPref::ZhCn => false,
+            LangPref::En => true,
+        }
+    }
+
+    pub fn label(self, english: bool) -> &'static str {
+        match (self, english) {
+            (LangPref::Auto, true) => "Auto (System)",
+            (LangPref::Auto, false) => "跟随系统",
+            (LangPref::ZhCn, _) => "简体中文",
+            (LangPref::En, _) => "English",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub quality: AudioQuality,
+    pub theme: ThemeKind,
+    pub visualizer: VisualizerKind,
+    pub show_translation: bool,
+    pub dynamic_cover_accent: bool,
+    pub cache_limit_mb: u64,
+    pub lang: LangPref,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            quality: AudioQuality::ExHigh,
+            theme: ThemeKind::CrimsonPulse,
+            visualizer: VisualizerKind::SpectrumBars,
+            show_translation: true,
+            dynamic_cover_accent: true,
+            cache_limit_mb: 512,
+            lang: LangPref::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SessionFile {
+    pub cookie: String,
+    pub profile: Option<UserProfile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppStateFile {
+    pub settings: AppSettings,
+    pub play_mode: PlayMode,
+    pub queue: Vec<Track>,
+    pub queue_index: usize,
+    pub recent_tracks: Vec<Track>,
+    pub search_history: Vec<String>,
+    pub liked_ids: Vec<u64>,
+}
+
+pub struct Store {
+    pub save_dir: PathBuf,
+    pub cache_dir: PathBuf,
+}
+
+impl Store {
+    pub fn open() -> Self {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let save_dir = std::env::var_os("GIZLET_SAVE_DIR")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share/cloudmusic"));
+        let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+            .filter(|s| !s.is_empty())
+            .map(|p| PathBuf::from(p).join("cloudmusic"))
+            .unwrap_or_else(|| save_dir.join("cache"));
+
+        let _ = fs::create_dir_all(&save_dir);
+        let _ = fs::create_dir_all(&cache_dir);
+        Self { save_dir, cache_dir }
+    }
+
+    pub fn load_session(&self) -> SessionFile {
+        let path = self.save_dir.join("session.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_session(&self, session: &SessionFile) {
+        let path = self.save_dir.join("session.json");
+        if let Ok(json) = serde_json::to_string_pretty(session) {
+            write_atomic_secure(&path, json.as_bytes(), true);
+        }
+    }
+
+    pub fn load_state(&self) -> AppStateFile {
+        let path = self.save_dir.join("state.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_state(&self, state: &AppStateFile) {
+        let path = self.save_dir.join("state.json");
+        if let Ok(json) = serde_json::to_string_pretty(state) {
+            write_atomic_secure(&path, json.as_bytes(), false);
+        }
+    }
+
+    pub fn liked_set(state: &AppStateFile) -> HashSet<u64> {
+        state.liked_ids.iter().copied().collect()
+    }
+}
+
+fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, bytes).is_ok() {
+        #[cfg(unix)]
+        if mode_0600 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = mode_0600;
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_state_and_session() {
+        let tmp = std::env::temp_dir().join(format!("cloudmusic_store_test_{}", std::process::id()));
+        let store = Store {
+            save_dir: tmp.clone(),
+            cache_dir: tmp.join("cache"),
+        };
+        let sess = SessionFile {
+            cookie: "MUSIC_U=abc123; __csrf=xyz".into(),
+            profile: Some(UserProfile {
+                uid: 42,
+                nickname: "Tester".into(),
+                vip_type: 11,
+                ..Default::default()
+            }),
+        };
+        store.save_session(&sess);
+        let loaded = store.load_session();
+        assert_eq!(loaded.cookie, sess.cookie);
+        assert_eq!(loaded.profile.unwrap().uid, 42);
+
+        let mut st = AppStateFile::default();
+        st.settings.quality = AudioQuality::Lossless;
+        st.liked_ids = vec![101, 202];
+        store.save_state(&st);
+        let loaded_st = store.load_state();
+        assert_eq!(loaded_st.settings.quality, AudioQuality::Lossless);
+        assert_eq!(loaded_st.liked_ids, vec![101, 202]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

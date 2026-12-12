@@ -1,0 +1,534 @@
+use crate::audio::spectrum::{BAND_COUNT, SpectrumAnalyzer};
+use crate::audio::PlaybackStatus;
+use crate::cache::CoverManager;
+use crate::ncm::models::{format_duration, LyricLine};
+use crate::state::{Msg, PlayingRightView, UiModel};
+use crate::store::VisualizerKind;
+use crate::ui::track_row;
+use rayui::ffi::Color;
+use rayui::prelude::*;
+use std::f32::consts::TAU;
+use std::sync::Arc;
+
+#[allow(clippy::too_many_arguments)]
+pub fn view(
+    model: &UiModel,
+    covers: &Arc<CoverManager>,
+    audio_status: PlaybackStatus,
+    pos_secs: f64,
+    dur_secs: f64,
+    spectrum: &SpectrumAnalyzer,
+    cover_accent: Option<Color>,
+    english: bool,
+) -> Element<Msg> {
+    let current = model.queue.get(model.queue_index);
+    let Some(track) = current else {
+        return column([
+            spacer().fill_height(),
+            icon(Icon::Speaker, 64.0).role(Role::Primary),
+            text(if english {
+                "Nothing Playing Yet"
+            } else {
+                "当前暂无播放曲目"
+            })
+            .style(Type::Title),
+            text(if english {
+                "Pick a playlist from Discover, try Personal FM, or search any song."
+            } else {
+                "前往「发现」挑选歌单、开启「私人漫游」，或使用「搜索」点播歌曲。"
+            })
+            .role(Role::OnSurfaceVariant)
+            .wrap()
+            .text_align(Align::Center),
+            row([
+                button(if english { "Personal FM" } else { "开启私人漫游" })
+                    .icon(Icon::Bolt)
+                    .autofocus()
+                    .on_press(Msg::OpenPersonalFm),
+                button(if english { "Go Discover" } else { "去发现音乐" })
+                    .button_style(ButtonStyle::Tonal)
+                    .on_press(Msg::SelectTab(0)),
+            ])
+            .gap(12.0),
+            spacer().fill_height(),
+        ])
+        .gap(14.0)
+        .center()
+        .fill();
+    };
+
+    let cover_src = covers
+        .get_or_fetch(&track.cover_url)
+        .map(|(p, _)| ImageSource::File(p));
+    let is_playing = audio_status == PlaybackStatus::Playing || audio_status == PlaybackStatus::Loading;
+    let is_liked = model.liked_ids.contains(&track.id);
+    let dur = if dur_secs > 0.5 {
+        dur_secs
+    } else {
+        track.duration_secs()
+    };
+    let ratio = if dur > 0.1 {
+        (pos_secs / dur).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    let (vw, _) = viewport();
+    let left_w = if vw >= 1100.0 { 460.0 } else { 360.0 };
+    let art_size = if vw >= 1100.0 { 188.0 } else { 142.0 };
+
+    // Left Stage: Ambient Glow + Spinning Vinyl + Floating Album Cover + 24-Band Visualizer + Track Info
+    let bass = spectrum.bass_energy;
+    let accent = cover_accent;
+    let stage_bg = custom(move |p, rect, _| {
+        p.push_clip(rect);
+        let scheme = p.colors();
+        let pri = accent.unwrap_or(scheme.primary);
+        let cx = rect.x + rect.w * 0.44;
+        let cy = rect.y + rect.h * 0.50;
+
+        // Ambient cover aura reactive to bass
+        let aura_r = rect.h * (0.58 + bass * 0.14);
+        p.circle_gradient(cx, cy, aura_r, alpha(pri, 0.28 + bass * 0.14), alpha(pri, 0.0));
+
+        // Spinning Vinyl Disc peeking out to the right
+        let disc_cx = rect.x + rect.w * 0.62;
+        let disc_cy = cy;
+        let disc_r = art_size * 0.46;
+        p.circle(disc_cx + 3.0, disc_cy + 5.0, disc_r + 3.0, alpha(Color { r: 0, g: 0, b: 0, a: 255 }, 0.45));
+        p.circle(disc_cx, disc_cy, disc_r, Color { r: 16, g: 16, b: 20, a: 255 });
+        for ring_i in 1..6 {
+            let r = disc_r * (0.45 + ring_i as f32 * 0.09);
+            p.ring(disc_cx, disc_cy, r - 1.0, r, 0.0, 360.0, alpha(Color { r: 255, g: 255, b: 255, a: 255 }, 0.08));
+        }
+        let spin_deg = if is_playing {
+            (p.time * 42.0 % 360.0) as f32
+        } else {
+            24.0
+        };
+        p.ring(disc_cx, disc_cy, disc_r * 0.55, disc_r * 0.88, spin_deg, spin_deg + 42.0, alpha(Color { r: 255, g: 255, b: 255, a: 255 }, 0.14));
+        p.ring(disc_cx, disc_cy, disc_r * 0.55, disc_r * 0.88, spin_deg + 180.0, spin_deg + 222.0, alpha(Color { r: 255, g: 255, b: 255, a: 255 }, 0.14));
+        p.circle(disc_cx, disc_cy, disc_r * 0.30, pri);
+        p.circle(disc_cx, disc_cy, disc_r * 0.09, scheme.background_bottom);
+        p.pop_clip();
+    })
+    .fill();
+
+    let cover_widget = match cover_src {
+        Some(src) => image(src)
+            .aspect(1.0)
+            .radius(18.0)
+            .width(Size::Fixed(art_size))
+            .height(Size::Fixed(art_size)),
+        None => surface([icon(Icon::Speaker, 56.0).role(Role::Primary)])
+            .center()
+            .radius(18.0)
+            .width(Size::Fixed(art_size))
+            .height(Size::Fixed(art_size)),
+    };
+
+    let stage_box = stack([
+        stage_bg,
+        row([
+            spacer().width(Size::Fixed(12.0)),
+            cover_widget,
+            spacer().fill_width(),
+        ])
+        .align(Align::Center)
+        .fill(),
+    ])
+    .fill_width()
+    .height(Size::Fixed(art_size + 10.0));
+
+    // Visualizer Canvas
+    let bands = spectrum.bands;
+    let wave = spectrum.waveform;
+    let vis_kind = model.settings.visualizer;
+    let vis_canvas = custom(move |p, rect, _| {
+        p.push_clip(rect);
+        let scheme = p.colors();
+        let pri = accent.unwrap_or(scheme.primary);
+        let bright = mix(pri, Color { r: 255, g: 255, b: 255, a: 255 }, 0.45);
+        p.rect(rect.x, rect.y, rect.w, rect.h, 14.0, alpha(scheme.surface, 0.72));
+
+        match vis_kind {
+            VisualizerKind::SpectrumBars => {
+                let pad_x = 12.0;
+                let inner_w = (rect.w - pad_x * 2.0).max(40.0);
+                let step = inner_w / BAND_COUNT as f32;
+                let bar_w = (step * 0.64).max(3.0);
+                let base_y = rect.y + rect.h - 10.0;
+                let max_h = (rect.h - 20.0).max(12.0);
+                for (i, &val) in bands.iter().enumerate() {
+                    let h = (val * max_h).max(3.5);
+                    let x = rect.x + pad_x + i as f32 * step + (step - bar_w) * 0.5;
+                    let t = i as f32 / BAND_COUNT as f32;
+                    let c = mix(pri, bright, t * 0.7 + val * 0.3);
+                    p.rect(x, base_y - h, bar_w, h, bar_w * 0.45, c);
+                    p.rect(x, base_y - h - 3.5, bar_w, 2.5, 1.0, alpha(bright, 0.75));
+                }
+            }
+            VisualizerKind::MirrorWave => {
+                let pad_x = 12.0;
+                let inner_w = (rect.w - pad_x * 2.0).max(40.0);
+                let cy = rect.y + rect.h * 0.5;
+                let amp = (rect.h * 0.42).max(10.0);
+                let step = inner_w / wave.len() as f32;
+                for i in 0..wave.len().saturating_sub(1) {
+                    let x1 = rect.x + pad_x + i as f32 * step;
+                    let x2 = x1 + step;
+                    let y1 = cy + wave[i] * amp;
+                    let y2 = cy + wave[i + 1] * amp;
+                    p.line(x1, y1, x2, y2, 2.5, bright);
+                    p.line(x1, cy - wave[i] * amp * 0.65, x2, cy - wave[i + 1] * amp * 0.65, 1.8, alpha(pri, 0.7));
+                }
+                p.line(rect.x + pad_x, cy, rect.x + rect.w - pad_x, cy, 1.0, alpha(scheme.outline, 0.5));
+            }
+            VisualizerKind::VinylPulse => {
+                let cx = rect.cx();
+                let cy = rect.cy();
+                let max_r = (rect.h * 0.44).min(rect.w * 0.42);
+                for ring_i in 0..4 {
+                    let e = bands[ring_i * 5];
+                    let r = max_r * (0.28 + ring_i as f32 * 0.22 + e * 0.14);
+                    p.ring(cx, cy, r - 2.0, r, 0.0, 360.0, alpha(mix(pri, bright, ring_i as f32 * 0.25), 0.7));
+                }
+                let dots = 16;
+                for d in 0..dots {
+                    let a = (d as f32 / dots as f32) * TAU + (p.time as f32 * 0.8);
+                    let e = bands[(d * BAND_COUNT / dots) % BAND_COUNT];
+                    let r = max_r * (0.55 + e * 0.42);
+                    p.circle(cx + a.cos() * r, cy + a.sin() * r, 2.8 + e * 2.5, bright);
+                }
+            }
+        }
+        p.pop_clip();
+    })
+    .fill_width()
+    .height(Size::Fixed(50.0))
+    .on_press_hint(
+        Msg::CycleVisualizer,
+        if english { "Visualizer" } else { "切换频谱" },
+    );
+
+    // Track Metadata & Telemetry
+    let mut badges_row = row::<Msg>([]).gap(6.0).align(Align::Center);
+    if !model.stream_badge.is_empty() {
+        badges_row = badges_row.child(chip(&model.stream_badge, true));
+    }
+    if track.is_vip() {
+        badges_row = badges_row.child(chip("VIP", false));
+    }
+    if model.is_fm_mode {
+        badges_row = badges_row.child(chip("FM", true));
+    }
+    if track.is_cloud {
+        badges_row = badges_row.child(chip(if english { "CLOUD" } else { "云盘" }, false));
+    }
+
+    let left_col = column([
+        stage_box,
+        vis_canvas,
+        text(&track.name).style(Type::BodyStrong).fill_width(),
+        text(format!("{} · {}", track.artists, track.album))
+            .style(Type::Caption)
+            .role(Role::OnSurfaceVariant)
+            .fill_width(),
+        badges_row,
+    ])
+    .gap(5.0)
+    .width(Size::Fixed(left_w))
+    .fill_height();
+
+    // Right Panel: Segmented Selector + Lyrics / Queue / Comments
+    let seg_labels = vec![
+        PlayingRightView::Lyrics.label(english).to_string(),
+        PlayingRightView::Queue.label(english).to_string(),
+        PlayingRightView::Comments.label(english).to_string(),
+    ];
+    let seg_idx = match model.playing_right {
+        PlayingRightView::Lyrics => 0,
+        PlayingRightView::Queue => 1,
+        PlayingRightView::Comments => 2,
+    };
+    let right_header = row([
+        segmented(seg_labels, seg_idx, |idx| {
+            let view = match idx {
+                1 => PlayingRightView::Queue,
+                2 => PlayingRightView::Comments,
+                _ => PlayingRightView::Lyrics,
+            };
+            Msg::SetPlayingRightView(view)
+        }),
+        spacer().fill_width(),
+        text(if english { "Y Switch" } else { "Y 切换" })
+            .style(Type::Caption)
+            .role(Role::Faint),
+    ])
+    .align(Align::Center)
+    .fill_width();
+
+    let right_body = match model.playing_right {
+        PlayingRightView::Lyrics => {
+            build_lyrics_view(&model.lyrics, (pos_secs * 1000.0) as u64, model.settings.show_translation, english)
+        }
+        PlayingRightView::Queue => build_queue_view(model, english),
+        PlayingRightView::Comments => build_comments_view(model, english),
+    };
+
+    let right_col = surface([right_header, right_body.fill()])
+        .gap(12.0)
+        .pad(16.0)
+        .radius(20.0)
+        .fill();
+
+    // Bottom Transport HUD
+    let seek_slider = slider(ratio)
+        .fill_width()
+        .on_change(Msg::SeekRatio, 0.04)
+        .key("playing_seek");
+
+    let time_bar = row([
+        text(format_duration(pos_secs))
+            .style(Type::Caption)
+            .role(Role::OnSurfaceVariant),
+        seek_slider,
+        text(format_duration(dur))
+            .style(Type::Caption)
+            .role(Role::OnSurfaceVariant),
+    ])
+    .gap(12.0)
+    .align(Align::Center)
+    .fill_width();
+
+    let play_label = match audio_status {
+        PlaybackStatus::Loading => {
+            if english {
+                "Loading..."
+            } else {
+                "缓冲中..."
+            }
+        }
+        PlaybackStatus::Playing => {
+            if english {
+                "Pause"
+            } else {
+                "暂停"
+            }
+        }
+        _ => {
+            if english {
+                "Play"
+            } else {
+                "播放"
+            }
+        }
+    };
+
+    let transport = row([
+        button(model.play_mode.label(english))
+            .button_style(ButtonStyle::Tonal)
+            .on_press(Msg::CyclePlayMode),
+        button(if english { "Prev" } else { "上一首" })
+            .icon(Icon::ChevronLeft)
+            .button_style(ButtonStyle::Tonal)
+            .on_press(Msg::PrevTrack),
+        button(play_label)
+            .button_style(ButtonStyle::Filled)
+            .autofocus()
+            .on_press(Msg::TogglePlayPause),
+        button(if english { "Next" } else { "下一首" })
+            .icon(Icon::ChevronRight)
+            .button_style(ButtonStyle::Tonal)
+            .on_press(Msg::NextTrack),
+        button(if is_liked { "♥" } else { "♡" })
+            .button_style(if is_liked {
+                ButtonStyle::Filled
+            } else {
+                ButtonStyle::Tonal
+            })
+            .on_press(Msg::ToggleLikeCurrent),
+        button(model.settings.quality.short_badge())
+            .button_style(ButtonStyle::Outlined)
+            .on_press(Msg::OpenQualityPicker),
+    ])
+    .gap(8.0)
+    .justify(Justify::Center)
+    .align(Align::Center)
+    .fill_width();
+
+    column([
+        row([left_col, right_col]).gap(16.0).fill(),
+        surface([time_bar, transport])
+            .gap(6.0)
+            .padding(Insets::xy(14.0, 10.0))
+            .radius(18.0)
+            .fill_width(),
+    ])
+    .gap(10.0)
+    .fill()
+    .on_tertiary(
+        Msg::CyclePlayingRightView,
+        if english { "Lyrics/Queue" } else { "歌词/队列" },
+    )
+    .on_secondary(
+        Msg::ToggleLikeCurrent,
+        if english { "Like" } else { "红心" },
+    )
+}
+
+fn build_lyrics_view(
+    lyrics: &[LyricLine],
+    pos_ms: u64,
+    show_trans: bool,
+    english: bool,
+) -> Element<Msg> {
+    if lyrics.is_empty() {
+        return column([
+            spacer().fill_height(),
+            text(if english {
+                "Instrumental / No Synced Lyrics"
+            } else {
+                "纯音乐或暂无同步歌词"
+            })
+            .style(Type::Title)
+            .role(Role::OnSurfaceVariant),
+            spacer().fill_height(),
+        ])
+        .center()
+        .fill();
+    }
+
+    let active_idx = lyrics
+        .partition_point(|l| l.time_ms <= pos_ms)
+        .saturating_sub(1);
+    let start = active_idx.saturating_sub(1);
+    let end = (start + 5).min(lyrics.len());
+    let start = end.saturating_sub(5);
+
+    let mut col = column::<Msg>([]).gap(8.0).fill_width();
+    for (idx, line) in lyrics[start..end].iter().enumerate() {
+        let abs = start + idx;
+        let is_active = abs == active_idx;
+        if is_active {
+            let mut active_box = column([
+                text(&line.text)
+                    .style(Type::BodyStrong)
+                    .role(Role::Primary)
+                    .wrap()
+                    .fill_width(),
+            ])
+            .gap(3.0)
+            .fill_width();
+            if show_trans {
+                if let Some(tr) = &line.trans {
+                    active_box = active_box.child(
+                        text(tr)
+                            .style(Type::Caption)
+                            .role(Role::OnSurface)
+                            .wrap()
+                            .fill_width(),
+                    );
+                }
+            }
+            col = col.child(
+                surface([active_box])
+                    .role(Role::SurfaceVariant)
+                    .padding(Insets::xy(12.0, 8.0))
+                    .radius(12.0)
+                    .fill_width(),
+            );
+        } else {
+            let dist = abs.abs_diff(active_idx);
+            let role = if dist <= 1 {
+                Role::OnSurfaceVariant
+            } else {
+                Role::Faint
+            };
+            let mut item = column([text(&line.text).style(Type::Body).role(role).wrap().fill_width()])
+                .gap(2.0)
+                .fill_width();
+            if show_trans {
+                if let Some(tr) = &line.trans {
+                    item = item.child(text(tr).style(Type::Caption).role(role).wrap().fill_width());
+                }
+            }
+            col = col.child(item.padding(Insets::xy(12.0, 2.0)));
+        }
+    }
+    col.scroll().fill().key("lyrics_scroll")
+}
+
+fn build_queue_view(model: &UiModel, english: bool) -> Element<Msg> {
+    if model.queue.is_empty() {
+        return text(if english {
+            "Queue is empty"
+        } else {
+            "播放队列为空"
+        })
+        .role(Role::OnSurfaceVariant);
+    }
+
+    let rows: Vec<Element<Msg>> = model
+        .queue
+        .iter()
+        .enumerate()
+        .map(|(idx, track)| {
+            let is_cur = idx == model.queue_index;
+            let is_liked = model.liked_ids.contains(&track.id);
+            track_row(track, idx, is_cur, is_liked, english)
+                .on_press_hint(
+                    Msg::PlayFromQueue(idx),
+                    if english { "Play" } else { "播放" },
+                )
+                .on_secondary(
+                    Msg::RemoveFromQueue(idx),
+                    if english { "Remove" } else { "移除" },
+                )
+        })
+        .collect();
+
+    column(rows).gap(6.0).scroll().fill().key("queue_scroll")
+}
+
+fn build_comments_view(model: &UiModel, english: bool) -> Element<Msg> {
+    if model.comments.is_empty() {
+        return column([
+            spacer().fill_height(),
+            text(if english {
+                "No hot comments loaded yet"
+            } else {
+                "暂无热门乐评"
+            })
+            .role(Role::OnSurfaceVariant),
+            spacer().fill_height(),
+        ])
+        .center()
+        .fill();
+    }
+
+    let cards: Vec<Element<Msg>> = model
+        .comments
+        .iter()
+        .map(|c| {
+            surface([
+                row([
+                    text(&c.user).style(Type::BodyStrong).role(Role::Primary),
+                    spacer().fill_width(),
+                    text(format!("♥ {}", c.liked_count))
+                        .style(Type::Caption)
+                        .role(Role::OnSurfaceVariant),
+                ])
+                .fill_width(),
+                text(&c.content).wrap().fill_width(),
+            ])
+            .role(Role::SurfaceVariant)
+            .gap(6.0)
+            .padding(Insets::xy(14.0, 10.0))
+            .radius(14.0)
+            .fill_width()
+        })
+        .collect();
+
+    column(cards).gap(8.0).scroll().fill().key("comments_scroll")
+}
