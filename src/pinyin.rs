@@ -186,14 +186,7 @@ impl SearchEditor {
                 }
                 None
             }
-            KeyboardMsg::Back => {
-                if self.syllable.pop().is_some() {
-                    self.page = 0;
-                    None
-                } else {
-                    Some(KeyboardEvent::Cancel)
-                }
-            }
+            KeyboardMsg::Back => Some(KeyboardEvent::Cancel),
             KeyboardMsg::Key(Key::Done) | KeyboardMsg::Text(TextInput::Submit) => {
                 if !self.syllable.is_empty() {
                     if self.chinese {
@@ -298,6 +291,14 @@ mod tests {
         assert!(!ed.chinese);
         assert_eq!(ed.keys.text, "tay");
         assert!(ed.syllable.is_empty());
+    }
+
+    #[test]
+    fn back_cancels_with_pending_pinyin() {
+        let mut editor = SearchEditor::new("原词".into(), true);
+        editor.syllable = "zhou".into();
+        assert_eq!(editor.handle(KeyboardMsg::Back, None), Some(KeyboardEvent::Cancel));
+        assert_eq!(editor.keys.text, "原词");
     }
 
     #[test]

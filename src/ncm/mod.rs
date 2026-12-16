@@ -93,19 +93,6 @@ impl NcmClient {
         pairs.join("; ")
     }
 
-    pub fn set_raw_cookie(&self, raw: &str) {
-        let mut guard = self.state.lock().unwrap();
-        guard.cookies.clear();
-        parse_cookie_string(raw, &mut guard.cookies);
-    }
-
-    pub fn clear_login_cookies(&self) {
-        let mut guard = self.state.lock().unwrap();
-        guard.cookies.remove("MUSIC_U");
-        guard.cookies.remove("__csrf");
-        guard.anonymous_ready = false;
-    }
-
     pub fn ensure_session(&self) {
         let need_anon = {
             let guard = self.state.lock().unwrap();
@@ -440,7 +427,7 @@ impl NcmClient {
         self.ensure_session();
         let res = self.post_eapi(
             "/api/v6/playlist/detail",
-            json!({ "id": id, "n": 100000, "s": 8 }),
+            json!({ "id": id, "n": 100, "s": 8 }),
         )?;
         let pl = res
             .get("playlist")
@@ -478,26 +465,20 @@ impl NcmClient {
             })
             .unwrap_or_default();
 
-        let mut tracks: Vec<Track> = pl
+        let tracks: Vec<Track> = pl
             .get("tracks")
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(parse_track).collect())
             .unwrap_or_default();
 
-        if track_ids.len() > tracks.len() && !track_ids.is_empty() {
-            let capped: Vec<u64> = track_ids.into_iter().take(200).collect();
-            if let Ok(full) = self.song_details(&capped) {
-                if !full.is_empty() {
-                    tracks = full;
-                }
-            }
+        let (tracks, remaining) = playlist_pages(tracks, track_ids);
+        let mut detail = PlaylistDetail { summary, description, tracks, remaining };
+        if detail.tracks.is_empty() && !detail.remaining.is_empty() {
+            let count = detail.remaining.len().min(100);
+            detail.tracks = self.song_details(&detail.remaining[..count])?;
+            detail.remaining.drain(..count);
         }
-
-        Ok(PlaylistDetail {
-            summary,
-            description,
-            tracks,
-        })
+        Ok(detail)
     }
 
     pub fn song_details(&self, ids: &[u64]) -> Result<Vec<Track>, String> {
@@ -513,7 +494,8 @@ impl NcmClient {
                 all.extend(songs.iter().filter_map(parse_track));
             }
         }
-        Ok(all)
+        let mut by_id: HashMap<_, _> = all.into_iter().map(|track| (track.id, track)).collect();
+        Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
     }
 
     pub fn album_detail(&self, id: u64) -> Result<(AlbumSummary, Vec<Track>), String> {
@@ -607,7 +589,14 @@ impl NcmClient {
                 .unwrap_or("mp3")
                 .to_uppercase();
             let bitrate = item.get("br").and_then(|v| v.as_u64()).unwrap_or(0);
+            let expires = item.get("expi").and_then(Value::as_u64).unwrap_or(0);
+            let valid_until = (now_millis() as u64 / 1000).saturating_add(expires.min(86400));
+            let offline = !is_trial && expires > 0
+                && matches!(item.get("fee").and_then(Value::as_i64), Some(0 | 8))
+                && item.get("freeTrialPrivilege").and_then(|value| value.get("resConsumable")).and_then(Value::as_bool) != Some(true);
             return Ok(SongStreamInfo {
+                valid_until,
+                offline,
                 url: url.to_string(),
                 bitrate,
                 level,
@@ -854,6 +843,13 @@ impl NcmClient {
     }
 }
 
+fn playlist_pages(tracks: Vec<Track>, track_ids: Vec<u64>) -> (Vec<Track>, Vec<u64>) {
+    let mut known = std::collections::HashSet::new();
+    let tracks = tracks.into_iter().filter(|item| known.insert(item.id)).collect();
+    let remaining = track_ids.into_iter().filter(|id| known.insert(*id)).collect();
+    (tracks, remaining)
+}
+
 fn check_api_code(json: &Value) -> Result<(), String> {
     let code = json
         .get("code")
@@ -933,7 +929,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         .or_else(|| v.get("duration"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
-    let fee = v.get("fee").and_then(|x| x.as_i64()).unwrap_or(0);
+    let fee = v.get("fee").and_then(|x| x.as_i64()).unwrap_or(-1);
 
     Some(Track {
         id,
@@ -1053,6 +1049,18 @@ fn now_secs() -> u64 {
 #[cfg(test)]
 mod live_tests {
     use super::*;
+
+    #[test]
+    fn long_playlist_includes_tail_and_skips_duplicates() {
+        let track = parse_track(&json!({ "id": 1, "name": "test" })).unwrap();
+        let mut ids = (1..=431).collect::<Vec<_>>();
+        ids.push(205);
+        let (loaded, remaining) = playlist_pages(vec![track.clone(), track], ids);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(remaining.len(), 430);
+        assert_eq!(remaining.chunks(100).count(), 5);
+        assert_eq!(remaining.last(), Some(&431));
+    }
 
     #[test]
     #[ignore = "hits live NetEase Cloud Music API"]

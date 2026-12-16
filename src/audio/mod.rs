@@ -4,7 +4,6 @@ pub mod spectrum;
 use decoder::{DecoderHandle, OUTPUT_SAMPLE_RATE};
 use rayui::ffi;
 use spectrum::SpectrumAnalyzer;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 const STREAM_BUFFER_FRAMES: usize = 4096;
@@ -27,7 +26,7 @@ pub struct AudioEngine {
     scratch: Vec<i16>,
     pub track_finished: bool,
     pub last_error: Option<String>,
-    pub codec_label: String,
+    pub underruns: u64,
 }
 
 impl Default for AudioEngine {
@@ -47,7 +46,7 @@ impl AudioEngine {
             scratch: vec![0i16; STREAM_BUFFER_SAMPLES],
             track_finished: false,
             last_error: None,
-            codec_label: String::new(),
+            underruns: 0,
         }
     }
 
@@ -69,32 +68,23 @@ impl AudioEngine {
         }
     }
 
-    pub fn start_stream(
-        &mut self,
-        url: String,
-        cache_path: PathBuf,
-        ext_hint: String,
-        codec_label: String,
-        duration_secs: f64,
-        on_cached: Option<Box<dyn FnOnce(PathBuf) + Send>>,
-    ) {
+    pub fn activate(&mut self, decoder: DecoderHandle, paused: bool) {
         self.ensure_device();
         self.stop();
         self.last_error = None;
         self.track_finished = false;
-        self.codec_label = codec_label;
         self.status = PlaybackStatus::Loading;
-        self.decoder = Some(DecoderHandle::spawn(
-            url,
-            cache_path,
-            ext_hint,
-            duration_secs,
-            on_cached,
-        ));
+        self.decoder = Some(decoder);
         if let Some(stream) = self.stream {
             unsafe {
                 ffi::PlayAudioStream(stream);
             }
+            if paused {
+                self.pause();
+            }
+        } else {
+            self.last_error = Some("Audio device unavailable".into());
+            self.stop();
         }
     }
 
@@ -109,9 +99,15 @@ impl AudioEngine {
         }
     }
 
+    pub fn has_decoder(&self) -> bool {
+        self.decoder.is_some()
+    }
+
     pub fn resume(&mut self) {
         if self.status == PlaybackStatus::Paused {
-            self.status = PlaybackStatus::Playing;
+            self.status = if self.decoder.as_ref().is_none_or(|decoder| decoder.status.buffering.load(Ordering::Relaxed)) {
+                PlaybackStatus::Loading
+            } else { PlaybackStatus::Playing };
             if let Some(stream) = self.stream {
                 unsafe {
                     ffi::ResumeAudioStream(stream);
@@ -136,6 +132,7 @@ impl AudioEngine {
     pub fn seek(&mut self, secs: f64) {
         if let Some(dec) = &self.decoder {
             dec.seek(secs);
+            dec.ring.clear();
         }
     }
 
@@ -169,7 +166,7 @@ impl AudioEngine {
             return;
         }
 
-        if self.status == PlaybackStatus::Loading && !dec.status.buffering.load(Ordering::Relaxed) {
+        if self.status == PlaybackStatus::Loading && dec.ring.len() > 0 {
             self.status = PlaybackStatus::Playing;
         }
 
@@ -214,8 +211,11 @@ impl AudioEngine {
                 finished_now = true;
                 break;
             } else {
-                // Buffering: feed silence to keep stream clock steady without starving ALSA
                 if dec.ring.len() == 0 {
+                    if self.status == PlaybackStatus::Playing && pumped == 0 {
+                        self.underruns += 1;
+                        self.status = PlaybackStatus::Loading;
+                    }
                     break;
                 }
             }
@@ -231,6 +231,9 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
+        if std::env::var_os("CLOUDWAVE_AUDIO_STATS").is_some() {
+            eprintln!("Audio refill misses: {}", self.underruns);
+        }
         if let Some(stream) = self.stream.take() {
             unsafe {
                 ffi::UnloadAudioStream(stream);

@@ -23,7 +23,7 @@ pub fn view(
 ) -> Element<Msg> {
     let current = model.queue.get(model.queue_index);
     let Some(track) = current else {
-        return column([
+        let mut empty = column([
             spacer().fill_height(),
             icon(Icon::Speaker, 64.0).role(Role::Primary),
             text(if english {
@@ -55,12 +55,16 @@ pub fn view(
         .gap(14.0)
         .center()
         .fill();
+        if model.removed.is_some() {
+            empty = empty.child(button(if english { "Undo remove" } else { "撤销移除" }).on_press(Msg::UndoRemove));
+        }
+        return empty;
     };
 
     let cover_src = covers
         .get_or_fetch(&track.cover_url)
         .map(|(p, _)| ImageSource::File(p));
-    let is_playing = audio_status == PlaybackStatus::Playing || audio_status == PlaybackStatus::Loading;
+    let is_playing = audio_status == PlaybackStatus::Playing;
     let is_liked = model.liked_ids.contains(&track.id);
     let dur = if dur_secs > 0.5 {
         dur_secs
@@ -268,9 +272,28 @@ pub fn view(
     .align(Align::Center)
     .fill_width();
 
+    let large = model.settings.large_lyrics && model.playing_right == PlayingRightView::Lyrics;
     let right_body = match model.playing_right {
+        PlayingRightView::Lyrics if model.playback_error.is_some() => {
+            column([
+                text(model.playback_error.as_deref().unwrap_or_default()).wrap().fill_width().role(Role::OnSurface),
+                text(if english { "A to retry · B to go back" } else { "选择重试，或按 B 返回" }).role(Role::OnSurfaceVariant),
+            ]).gap(12.0).center().fill()
+        }
+        PlayingRightView::Lyrics if model.fetching_lyrics || model.lyrics_failed => {
+            text(match (model.fetching_lyrics, english) {
+                (true, true) => "Loading lyrics…", (true, false) => "正在加载歌词…",
+                (false, true) => "Lyrics unavailable", (false, false) => "暂时无法获取歌词",
+            }).role(Role::OnSurfaceVariant)
+        }
+        PlayingRightView::Comments if model.fetching_comments || model.comments_failed => {
+            text(match (model.fetching_comments, english) {
+                (true, true) => "Loading comments…", (true, false) => "正在加载热评…",
+                (false, true) => "Comments unavailable", (false, false) => "暂时无法获取热评",
+            }).role(Role::OnSurfaceVariant)
+        }
         PlayingRightView::Lyrics => {
-            build_lyrics_view(&model.lyrics, (pos_secs * 1000.0) as u64, model.settings.show_translation, english)
+            build_lyrics_view(&model.lyrics, (pos_secs * 1000.0) as u64, model.settings.show_translation, english, large)
         }
         PlayingRightView::Queue => build_queue_view(model, english),
         PlayingRightView::Comments => build_comments_view(model, english),
@@ -285,7 +308,7 @@ pub fn view(
     // Bottom Transport HUD
     let seek_slider = slider(ratio)
         .fill_width()
-        .on_change(Msg::SeekRatio, 0.04)
+        .on_change(Msg::SeekRatio, (10.0 / dur.max(10.0)) as f32)
         .key("playing_seek");
 
     let time_bar = row([
@@ -302,6 +325,7 @@ pub fn view(
     .fill_width();
 
     let play_label = match audio_status {
+        _ if model.playback_error.is_some() => if english { "Retry" } else { "重试" },
         PlaybackStatus::Loading => {
             if english {
                 "Loading..."
@@ -336,7 +360,7 @@ pub fn view(
         button(play_label)
             .button_style(ButtonStyle::Filled)
             .autofocus()
-            .on_press(Msg::TogglePlayPause),
+            .on_press_hint(Msg::TogglePlayPause, if audio_status == PlaybackStatus::Loading { if english { "Pause" } else { "暂停" } } else { play_label }),
         button(if english { "Next" } else { "下一首" })
             .icon(Icon::ChevronRight)
             .button_style(ButtonStyle::Tonal)
@@ -358,7 +382,17 @@ pub fn view(
     .fill_width();
 
     column([
-        row([left_col, right_col]).gap(16.0).fill(),
+        if large {
+            column([
+                row([
+                    text(format!("{} · {}", track.name, track.artists)).style(Type::BodyStrong).fill_width(),
+                    text(&model.stream_badge).role(Role::OnSurfaceVariant).style(Type::Caption),
+                ]).align(Align::Center).gap(10.0).fill_width(),
+                right_col,
+            ]).gap(8.0).fill()
+        } else {
+            row([left_col, right_col]).gap(16.0).fill()
+        },
         surface([time_bar, transport])
             .gap(6.0)
             .padding(Insets::xy(14.0, 10.0))
@@ -369,7 +403,7 @@ pub fn view(
     .fill()
     .on_tertiary(
         Msg::CyclePlayingRightView,
-        if english { "Lyrics/Queue" } else { "歌词/队列" },
+        model.playing_right.next().label(english),
     )
 }
 
@@ -378,6 +412,7 @@ fn build_lyrics_view(
     pos_ms: u64,
     show_trans: bool,
     english: bool,
+    large: bool,
 ) -> Element<Msg> {
     if lyrics.is_empty() {
         return column([
@@ -399,8 +434,9 @@ fn build_lyrics_view(
         .partition_point(|l| l.time_ms <= pos_ms)
         .saturating_sub(1);
     let start = active_idx.saturating_sub(1);
-    let end = (start + 5).min(lyrics.len());
-    let start = end.saturating_sub(5);
+    let count = if large { 3 } else { 5 };
+    let end = (start + count).min(lyrics.len());
+    let start = end.saturating_sub(count);
 
     let mut col = column::<Msg>([]).gap(8.0).fill_width();
     for (idx, line) in lyrics[start..end].iter().enumerate() {
@@ -409,8 +445,8 @@ fn build_lyrics_view(
         if is_active {
             let mut active_box = column([
                 text(&line.text)
-                    .style(Type::BodyStrong)
-                    .role(Role::Primary)
+                    .style(if large { Type::Headline } else { Type::Title })
+                    .role(Role::OnSurface)
                     .wrap()
                     .fill_width(),
             ])
@@ -441,7 +477,7 @@ fn build_lyrics_view(
             } else {
                 Role::Faint
             };
-            let mut item = column([text(&line.text).style(Type::Body).role(role).wrap().fill_width()])
+            let mut item = column([text(&line.text).style(if large { Type::Title } else { Type::Body }).role(role).wrap().fill_width()])
                 .gap(2.0)
                 .fill_width();
             if show_trans {
@@ -484,7 +520,14 @@ fn build_queue_view(model: &UiModel, english: bool) -> Element<Msg> {
         })
         .collect();
 
-    column(rows).gap(6.0).scroll().fill().key("queue_scroll")
+    let mut queue = column(rows).gap(6.0).scroll().fill().key("queue_scroll");
+    if model.removed.is_some() {
+        queue = column([
+            button(if english { "Undo remove" } else { "撤销移除" }).on_press(Msg::UndoRemove),
+            queue,
+        ]).gap(6.0).fill();
+    }
+    queue
 }
 
 fn build_comments_view(model: &UiModel, english: bool) -> Element<Msg> {

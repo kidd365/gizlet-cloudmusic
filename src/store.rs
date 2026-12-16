@@ -112,6 +112,7 @@ pub struct AppSettings {
     pub theme: ThemeKind,
     pub visualizer: VisualizerKind,
     pub show_translation: bool,
+    pub large_lyrics: bool,
     pub dynamic_cover_accent: bool,
     #[serde(default = "default_true")]
     pub background_audio: bool,
@@ -126,6 +127,7 @@ impl Default for AppSettings {
             theme: ThemeKind::CrimsonPulse,
             visualizer: VisualizerKind::SpectrumBars,
             show_translation: true,
+            large_lyrics: false,
             dynamic_cover_accent: true,
             background_audio: true,
             cache_limit_mb: 512,
@@ -177,6 +179,27 @@ impl Store {
         Self { save_dir, cache_dir }
     }
 
+    pub fn account(&self, uid: u64) -> Self {
+        Self {
+            save_dir: self.save_dir.join("accounts").join(uid.to_string()),
+            cache_dir: self.cache_dir.join("accounts").join(uid.to_string()),
+        }
+    }
+
+    pub fn migrate(&self, uid: u64) {
+        let scoped = self.account(uid);
+        let _ = fs::create_dir_all(&scoped.save_dir);
+        let _ = fs::create_dir_all(&scoped.cache_dir);
+        for (source, target) in [
+            (self.save_dir.join("state.json"), scoped.save_dir.join("state.json")),
+            (self.cache_dir.join("audio"), scoped.cache_dir.join("audio")),
+        ] {
+            if source.exists() && !target.exists() {
+                let _ = fs::rename(source, target);
+            }
+        }
+    }
+
     pub fn load_session(&self) -> SessionFile {
         let path = self.save_dir.join("session.json");
         fs::read_to_string(path)
@@ -216,8 +239,16 @@ fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, bytes).is_ok() {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if mode_0600 { 0o600 } else { 0o644 });
+    }
+    if options.open(&tmp).and_then(|mut file| file.write_all(bytes)).is_ok() {
         #[cfg(unix)]
         if mode_0600 {
             use std::os::unix::fs::PermissionsExt;
@@ -232,6 +263,19 @@ fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migrate_only_the_original_profile() {
+        let path = std::env::temp_dir().join(format!("cw-user-{}", std::process::id()));
+        let root = Store { save_dir: path.clone(), cache_dir: path.join("cache") };
+        let saved = AppStateFile { search_history: vec!["private".into()], ..Default::default() };
+        root.save_state(&saved);
+        root.migrate(42);
+        root.migrate(0);
+        assert!(root.account(0).load_state().search_history.is_empty());
+        assert_eq!(root.account(42).load_state().search_history, saved.search_history);
+        let _ = fs::remove_dir_all(path);
+    }
 
     #[test]
     fn roundtrip_state_and_session() {

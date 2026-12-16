@@ -108,7 +108,7 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
             if model.search_results.songs.is_empty() {
                 list_col = list_col.child(empty_hint(english));
             } else {
-                let tracks = model.search_results.songs.clone();
+                let tracks = &model.search_results.songs;
                 let cur_id = model.queue.get(model.queue_index).map(|t| t.id);
                 for (i, t) in tracks.iter().enumerate() {
                     let is_cur = cur_id == Some(t.id);
@@ -116,7 +116,7 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
                     list_col = list_col.child(
                         track_row(t, i, is_cur, is_liked, english)
                             .on_press_hint(
-                                Msg::PlayTrackAt(tracks.clone(), i),
+                                Msg::PlayTrackAt(i),
                                 if english { "Play" } else { "播放" },
                             )
                             .on_secondary(
@@ -185,6 +185,18 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
         }
     }
 
+    if model.next_search.is_some() {
+        let retry = model.search_error;
+        if retry && model.search_results.len() == 0 {
+            list_col = column::<Msg>([]).gap(10.0);
+        }
+        list_col = list_col.child(button(match (retry, english) {
+            (true, true) => "Search failed · Retry",
+            (true, false) => "搜索失败 · 重试",
+            (false, true) => "Load more",
+            (false, false) => "加载更多",
+        }).on_press(Msg::MoreSearch).fill_width());
+    }
     col.child(list_col.scroll().fill().key("search_res_scroll"))
 }
 

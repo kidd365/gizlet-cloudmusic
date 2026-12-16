@@ -93,7 +93,7 @@ def package(binary, metadata, folder):
     base_version = re.split(r"[-+]", spec["version"], maxsplit=1)[0]
     if base_version != cargo["package"]["version"]:
         raise ValueError("Cargo and Gizlet versions differ")
-    target, = spec.pop("packages")
+    target, browser = spec.pop("packages")
     manifest = {
         "schema": 1,
         **{key: spec[key] for key in MANIFEST_FIELDS if key in spec},
@@ -119,7 +119,6 @@ def package(binary, metadata, folder):
         icon_name = f"icon{icon_source.suffix.lower()}"
         manifest["icon"] = icon_name
         files[icon_name] = icon_source.read_bytes()
-    files["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     font_license_dirs = [APP / "licenses/fonts"]
     font_licenses = []
     for candidate_dir in font_license_dirs:
@@ -131,6 +130,14 @@ def package(binary, metadata, folder):
         raise ValueError("Font license files missing from licenses/fonts")
     for license_file in font_licenses:
         files[f"licenses/{license_file.name}"] = license_file.read_bytes()
+    write_package(folder, manifest, files)
+    pages = {name: (APP / "web" / name).read_bytes() for name in ("index.html", "player.css", "player.js")}
+    pages[manifest["icon"]] = files[manifest["icon"]]
+    write_package(folder, {**manifest, **browser}, pages)
+
+
+def write_package(folder, manifest, files):
+    files["manifest.json"] = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     files["CHECKSUMS"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(files.items())
     ).encode("ascii")
@@ -140,7 +147,7 @@ def package(binary, metadata, folder):
         for name, data in sorted(files.items()):
             entry = zipfile.ZipInfo(name)
             entry.create_system = 3
-            entry.external_attr = (0o100755 if name == target["entry"] else 0o100644) << 16
+            entry.external_attr = (0o100755 if name == manifest["entry"] else 0o100644) << 16
             archive.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED, compresslevel=6)
     print(output)
 

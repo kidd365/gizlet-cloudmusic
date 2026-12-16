@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>云音 · CloudWave</title>
+<link rel="stylesheet" href="./player.css">
+</head>
+<body>
+<main>
+  <header>
+    <strong>云音 <span>CloudWave</span></strong>
+    <span id="status" role="status"></span>
+    <label id="import" hidden>打开音乐<input type="file" accept="audio/*" multiple></label>
+  </header>
+  <section>
+    <div class="sleeve"><img src="icon.png" alt=""></div>
+    <div id="info">
+      <p id="index"></p>
+      <h1></h1>
+      <p id="artist"></p>
+      <canvas width="480" height="80" aria-hidden="true"></canvas>
+      <p id="hint"></p>
+    </div>
+    <ol hidden></ol>
+  </section>
+  <div class="progress"><time id="elapsed">00:00</time><input type="range" min="0" max="1000" value="0" aria-label="进度"><time id="duration"></time></div>
+  <footer>
+    <button data-action="l1"><kbd>L</kbd><span>上首</span></button>
+    <button data-action="a"><kbd>A</kbd><span>播放</span></button>
+    <button data-action="r1"><kbd>R</kbd><span>下首</span></button>
+    <button data-action="y"><kbd>Y</kbd><span>队列</span></button>
+    <button data-action="x"><kbd>X</kbd><span>循环</span></button>
+  </footer>
+</main>
+<script src="./player.js"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+* { box-sizing:border-box }
+:root {
+  --accent:#ff8ca5;
+  color-scheme:dark;
+  font:500 min(2.7vw,4.8vh)/1.4 "Microsoft YaHei",sans-serif;
+  color:#fff6fa;
+  background:#100e15;
+}
+body { margin:0 }
+main {
+  display:grid;
+  height:100dvh;
+  padding:3vh 5vw;
+  grid-template-rows:auto 1fr auto auto;
+  gap:2vh;
+  background:linear-gradient(132deg,#331a29,#0b0c14);
+}
+header,section,.progress,footer,button { display:flex; align-items:center }
+header { gap:2vw; color:#e5cdd9 }
+strong { margin-right:auto; color:white; font-size:1.16rem }
+strong span { color:var(--accent); font-weight:500; font-size:.96rem }
+label { cursor:pointer; color:var(--accent) }
+input[type=file] { display:none }
+section { gap:5vw; min-height:0 }
+.sleeve { width:min(35vw,56vh); aspect-ratio:1; flex:none; border-radius:50%; overflow:hidden; box-shadow:0 1.6vh 4vh #090711aa }
+img { display:block; width:127%; margin:-13.5%; animation:spin 18s linear infinite; animation-play-state:paused }
+.playing img { animation-play-state:running }
+@keyframes spin { to {transform:rotate(360deg)} }
+@media (prefers-reduced-motion:reduce) { img { animation:none } }
+#info,ol { flex:1; min-width:0 }
+p,h1,ol { margin:0 }
+h1,li,#artist { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+h1 { font-size:2.05rem; letter-spacing:.02em; margin:.9vh 0 0 }
+#index { font-variant-numeric:tabular-nums; color:var(--accent) }
+#hint,#artist { color:#dacbdc; font-size:.94rem }
+canvas { display:block; width:100%; height:10vh; margin:1.8vh 0 }
+ol { padding:0; list-style:none; font-size:1.15rem }
+li { padding:.5em .7em; border-radius:.4em }
+li[aria-current=true] { color:#24131e; background:var(--accent); font-weight:700 }
+.progress { gap:2vw; font:normal .91rem/1.25 monospace; color:#f8e7ef }
+input[type=range] { flex:1; min-width:0; height:1.6vh; accent-color:var(--accent) }
+footer { justify-content:space-between; gap:1vw }
+button { font:inherit; padding:.45em .55em; color:#fff6fa; border:none; gap:.42em; background:transparent; border-radius:.6em; cursor:pointer }
+button[data-action=a] { color:#210d18; background:var(--accent); font-weight:700 }
+kbd { border:1px solid currentColor; border-radius:.36em; min-width:1.38em; text-align:center; font:bold .92rem/1.28 monospace }
+:focus-visible { outline:2px solid #fff; outline-offset:2px }
+@media (max-aspect-ratio:1/1) {
+  :root { font-size:3.1vw }
+  section { flex-direction:column; justify-content:center }
+  .sleeve { width:min(58vw,34vh) }
+  #info,ol { text-align:center; flex:0 1 auto; width:88vw }
+  canvas { height:7vh }
+  h1 { font-size:2.6rem }
+}

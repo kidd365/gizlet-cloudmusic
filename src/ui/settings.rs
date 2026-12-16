@@ -55,9 +55,9 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         );
         col = col.child(
             list_row(if english {
-                "Import Cookie via Phone Companion"
+                "Search from phone"
             } else {
-                "局域网手机导入 Cookie"
+                "局域网手机传词"
             })
             .icon(Icon::Network)
             .trailing(Trailing::Chevron)
@@ -81,6 +81,7 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         .trailing(Trailing::Choice(
             model.settings.quality.label(english).into(),
         ))
+        .detail(if english { "Applies to the next track" } else { "下一首生效" })
         .on_adjust(Msg::AdjustQuality)
         .on_press(Msg::OpenQualityPicker),
     );
@@ -226,6 +227,13 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         .on_press(Msg::ToggleBackgroundAudio),
     );
 
+    col = col.child(
+        list_row(if english { "Large lyrics" } else { "大字歌词" })
+            .icon(Icon::Sun)
+            .detail(if english { "Hide album art and spectrum in Lyrics" } else { "歌词页隐藏唱片和频谱，放大当前行" })
+            .trailing(Trailing::Switch(model.settings.large_lyrics))
+            .on_press(Msg::ToggleLargeLyrics),
+    );
     col.padding(Insets {
         top: 4.0,
         right: 4.0,

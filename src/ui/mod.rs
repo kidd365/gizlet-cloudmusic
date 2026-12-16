@@ -93,6 +93,9 @@ pub fn view(
             .map(|t| t.label(english).to_string())
             .collect();
         p = p.tabs(tab_labels, model.tab as usize, Msg::SelectTab);
+        if model.tab == MainTab::Playing {
+            p = p.on_back_hint(Msg::BackFromPlaying, if english { "Back" } else { "返回" });
+        }
     } else {
         p = p.on_back_hint(
             Msg::PopSubPage,
@@ -105,7 +108,7 @@ pub fn view(
     }
 
     if let Some((msg, until)) = &model.toast_msg {
-        if *until > now {
+        if *until > now && model.overlay.is_none() {
             p = p.overlay(Some(toast(msg, "main_toast")));
         }
     }
@@ -126,6 +129,7 @@ pub fn view(
                 ]),
                 spacer().height(Size::Fixed(72.0)),
             ])
+            .modal()
             .fill(),
         ));
     }
@@ -184,7 +188,7 @@ fn view_subpage(
                     .icon(Icon::Bolt)
                     .autofocus()
                     .disabled(model.offline_tracks.is_empty())
-                    .on_press(Msg::PlayTrackAt(model.offline_tracks.clone(), 0)),
+                    .on_press(Msg::PlayTrackAt(0)),
                 button(if english { "Clear Cache" } else { "清空缓存" })
                     .button_style(ButtonStyle::Danger)
                     .disabled(model.offline_tracks.is_empty())
@@ -205,15 +209,22 @@ fn view_subpage(
                     model.liked_ids.contains(&t.id),
                     english,
                 )
-                .on_press(Msg::PlayTrackAt(model.offline_tracks.clone(), i))
+                .trailing(Trailing::Value(match (model.available.contains(&t.id), english) {
+                    (true, true) => "Available offline",
+                    (true, false) => "可离线播放",
+                    (false, true) => "Online check needed",
+                    (false, false) => "需联网确认",
+                }.into()))
+                .key(("cache", t.id))
+                .on_press_hint(Msg::PlayTrackAt(i), if english { "Play" } else { "播放" })
             })
             .collect();
         if rows.is_empty() {
             col = col.child(
                 text(if english {
-                    "Songs you stream are automatically cached here for offline listening."
+                    "Completed, eligible tracks appear here. Some need a connection."
                 } else {
-                    "播放过的歌曲会自动缓存于此，离线也能畅听。"
+                    "符合条件的歌曲缓存完成后会出现在这里。仅标有「可离线播放」的曲目支持限时离线。"
                 })
                 .role(Role::OnSurfaceVariant),
             );
@@ -246,7 +257,11 @@ fn view_subpage(
     };
 
     let subtitle = match sub {
-        SubPage::Playlist(d) if !d.description.is_empty() => d.description.clone(),
+        SubPage::Playlist(detail) if !detail.remaining.is_empty() => {
+            let total = detail.tracks.len() + detail.remaining.len();
+            if english { format!("Loaded {} of {total}", tracks.len()) } else { format!("已加载 {} / {total} 首", tracks.len()) }
+        }
+        SubPage::Playlist(d) if !d.description.is_empty() => d.description.lines().next().unwrap_or_default().to_owned(),
         SubPage::Album(a, _) => a.artist.clone(),
         _ => if english {
             format!("{} tracks", tracks.len())
@@ -265,11 +280,13 @@ fn view_subpage(
                     .role(Role::OnSurfaceVariant)
                     .fill_width(),
                 row([
-                    button(if english { "Play All" } else { "播放全部" })
+                    button(if matches!(sub, SubPage::Playlist(detail) if !detail.remaining.is_empty()) {
+                        if english { "Play loaded" } else { "播放已加载" }
+                    } else if english { "Play All" } else { "播放全部" })
                         .icon(Icon::Bolt)
                         .autofocus()
                         .disabled(tracks.is_empty())
-                        .on_press(Msg::PlaySubPageAll),
+                        .on_press(Msg::PlayTrackAt(0)),
                     button(if english { "Back" } else { "返回" })
                         .button_style(ButtonStyle::Tonal)
                         .on_press(Msg::PopSubPage),
@@ -297,7 +314,7 @@ fn view_subpage(
                 english,
             )
             .on_press_hint(
-                Msg::PlayTrackAt(tracks.to_vec(), i),
+                Msg::PlayTrackAt(i),
                 if english { "Play" } else { "播放" },
             )
             .on_secondary(
@@ -307,6 +324,15 @@ fn view_subpage(
         );
     }
 
+    if let SubPage::Playlist(detail) = sub {
+        if !detail.remaining.is_empty() {
+            rows.push(button(if english {
+                format!("Load more · {} left", detail.remaining.len())
+            } else {
+                format!("加载更多 · 还剩 {} 首", detail.remaining.len())
+            }).fill_width().on_press(Msg::MoreTracks));
+        }
+    }
     column([
         header,
         column(rows).gap(6.0).scroll().fill().key("subpage_scroll"),
@@ -416,6 +442,27 @@ fn mini_player_bar(
 
 fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> Option<Element<Msg>> {
     match model.overlay.as_ref()? {
+        Overlay::ClearCache => {
+            let size = model.cache_bytes as f64 / 1048576.0;
+            let count = model.offline_tracks.len();
+            let description = if english {
+                format!("Remove {count} tracks ({size:.1} MB) from this device? Current playback will continue.")
+            } else {
+                format!("将移除本机缓存的 {count} 首歌曲，共 {size:.1} MB。当前播放不受影响。")
+            };
+            Some(dialog(if english { "Clear audio cache?" } else { "清空音频缓存？" }, description)
+                .action(if english { "Cancel" } else { "取消" }, Msg::CloseOverlay)
+                .action(if english { "Clear" } else { "确认清空" }, Msg::ConfirmClear)
+                .on_back(Msg::CloseOverlay).into())
+        }
+        Overlay::Logout => Some(dialog(
+            if english { "Sign out?" } else { "退出登录？" },
+            if english { "Keep your history and cache for this account, or remove them from this device." }
+            else { "可为当前账号保留记录与缓存，或从本机清除。其他账号不能使用这些记录。" })
+            .action(if english { "Cancel" } else { "取消" }, Msg::CloseOverlay)
+            .action(if english { "Keep" } else { "保留并退出" }, Msg::ConfirmLogout(false))
+            .action(if english { "Remove" } else { "清除并退出" }, Msg::ConfirmLogout(true))
+            .on_back(Msg::CloseOverlay).into()),
         Overlay::QrLogin {
             png_path,
             status_text,
@@ -457,8 +504,8 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                     Msg::RefreshQrLogin,
                 )
                 .action(
-                    if english { "Phone Cookie" } else { "手机导入" },
-                    Msg::OpenCompanion,
+                    if english { "Close" } else { "关闭" },
+                    Msg::CloseOverlay,
                 )
                 .on_back(Msg::CloseOverlay)
                 .into(),
@@ -499,9 +546,9 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                         "局域网手机助手"
                     },
                     if english {
-                        "Scan with your phone on the same Wi-Fi to push Chinese search keywords or MUSIC_U cookie."
+                        "Use a trusted Wi-Fi network. Scan to send one search query."
                     } else {
-                        "同一 Wi-Fi 下手机扫码打开网页，可直接输入中文搜索词或粘贴 MUSIC_U Cookie。"
+                        "请连接同一可信 Wi-Fi，扫码发送一次搜索词。"
                     },
                 )
                 .content(content)
@@ -556,6 +603,7 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                     Msg::OpenCompanion,
                 )
                 .on_back(Msg::CloseOverlay);
+            m = m.item(Icon::Restart, if english { "Refresh Discover" } else { "刷新发现页" }, Msg::RefreshDiscover);
             if model.queue.get(model.queue_index).is_some() {
                 m = m.item(
                     Icon::ChevronRight,
@@ -580,7 +628,12 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                 .unwrap_or(1);
             Some(
                 picker(
-                    if english { "Audio Quality" } else { "选择默认音质" },
+                    match (model.tab == MainTab::Playing, english) {
+                        (true, true) => "Playback quality",
+                        (true, false) => "切换当前音质",
+                        (false, true) => "Default for next track",
+                        (false, false) => "默认音质 · 下一首生效",
+                    },
                     labels,
                     cur,
                     |i| Msg::SetQuality(AudioQuality::ALL[i]),
@@ -705,6 +758,9 @@ fn build_search_keyboard(
 
     let top_preview = row([
         field(preview_text, placeholder).fill_width(),
+        text(if total_cands > CANDIDATE_PAGE_SIZE {
+            format!("{}/{}", page + 1, max_page + 1)
+        } else { String::new() }).style(Type::BodyStrong).role(Role::OnSurface),
         mode_btn,
         clear_btn,
         phone_btn,
@@ -748,29 +804,6 @@ fn build_search_keyboard(
                         )
                         .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
                 );
-            }
-            if total_cands > CANDIDATE_PAGE_SIZE {
-                cand_row = cand_row
-                    .child(
-                        button("<")
-                            .button_style(ButtonStyle::Text)
-                            .key("kb_prev_pg")
-                            .on_press(Msg::PinyinPage(-1))
-                            .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
-                    )
-                    .child(
-                        text(format!("{}/{}", page + 1, max_page + 1))
-                            .style(Type::Caption)
-                            .role(Role::OnSurfaceVariant)
-                            .width(Size::Fit),
-                    )
-                    .child(
-                        button(">")
-                            .button_style(ButtonStyle::Text)
-                            .key("kb_next_pg")
-                            .on_press(Msg::PinyinPage(1))
-                            .on_secondary(Msg::SearchKey(KeyboardMsg::Key(Key::Backspace)), del_hint),
-                    );
             }
         }
         surface([cand_row])
@@ -908,7 +941,7 @@ fn build_search_keyboard(
     .on_text(|t| Msg::SearchKey(KeyboardMsg::Text(t)))
     .on_back_hint(
         Msg::SearchKey(KeyboardMsg::Back),
-        if english { "Delete / Close" } else { "删字 / 关闭" },
+        if english { "Close" } else { "关闭" },
     )
     .on_tertiary(
         Msg::ToggleChineseIme,

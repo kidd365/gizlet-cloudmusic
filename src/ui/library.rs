@@ -74,7 +74,7 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
                     text(if english {
                         "Sign in with NetEase Cloud Music QR code to unlock VIP lossless audio, Daily 30, and your playlists."
                     } else {
-                        "微信/网易云 App 扫码登录黑胶 VIP 账号，同步红心歌单、私人云盘与无损音质。"
+                        "用网易云音乐 App 扫码，同步红心歌单和音乐云盘。"
                     })
                     .role(Role::OnSurfaceVariant)
                     .wrap()
@@ -126,6 +126,16 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
     .gap(10.0)
     .fill_width();
     col = col.child(quick);
+    if !model.recent_tracks.is_empty() {
+        col = col.child(section(if english { "Recently played" } else { "最近听过" }));
+        for track in model.recent_tracks.iter().take(3) {
+            col = col.child(list_row(&track.name)
+                .detail(&track.artists)
+                .on_press_hint(Msg::PlayRecent(track.id), if english { "Play" } else { "播放" }));
+        }
+    } else {
+        col = col.child(text(if english { "Recently played tracks will appear here." } else { "开始听歌后，可在这里快速续听。" }).role(Role::OnSurfaceVariant));
+    }
 
     // 3. Created Playlists
     if !model.created_playlists.is_empty() {

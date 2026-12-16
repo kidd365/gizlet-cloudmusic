@@ -136,6 +136,8 @@ impl SubPage {
 }
 
 pub enum Overlay {
+    ClearCache,
+    Logout,
     QrLogin {
         key: String,
         png_path: PathBuf,
@@ -155,6 +157,8 @@ pub enum Overlay {
 }
 
 pub enum WorkerMsg {
+    MoreTracks(u64, usize, Result<Vec<Track>, String>),
+    VerifiedLogin(String, Result<UserProfile, String>),
     DiscoverLoaded {
         personalized: Vec<PlaylistSummary>,
         toplists: Vec<PlaylistSummary>,
@@ -171,21 +175,23 @@ pub enum WorkerMsg {
     SearchLoaded {
         query: String,
         kind: SearchKind,
+        offset: u32,
         res: Result<SearchResults, String>,
     },
-    PersonalFmLoaded(Result<Vec<Track>, String>),
+    PersonalFmLoaded(u64, Result<Vec<Track>, String>),
     StreamResolved {
-        track_id: u64,
+        serial: u64,
         quality: AudioQuality,
+        switching: bool,
         res: Result<SongStreamInfo, String>,
     },
     LyricsLoaded {
-        track_id: u64,
-        lines: Vec<LyricLine>,
+        serial: u64,
+        lines: Option<Vec<LyricLine>>,
     },
     CommentsLoaded {
-        track_id: u64,
-        comments: Vec<CommentItem>,
+        serial: u64,
+        comments: Option<Vec<CommentItem>>,
     },
     QrKeyReady(Result<(String, String), String>),
     QrPolled(String, Result<QrPollState, String>),
@@ -213,8 +219,15 @@ pub enum Msg {
     CarouselSelect(usize),
 
     // Playback & Queue
-    PlayTrackAt(Vec<Track>, usize),
-    PlaySubPageAll,
+    PlayTrackAt(usize),
+    PlayRecent(u64),
+    BackFromPlaying,
+    UndoRemove,
+    ToggleLargeLyrics,
+    MoreTracks,
+    MoreSearch,
+    ConfirmClear,
+    ConfirmLogout(bool),
     PlayFromQueue(usize),
     RemoveFromQueue(usize),
     TogglePlayPause,
@@ -272,6 +285,17 @@ pub enum Msg {
 pub struct UiModel {
     pub tab: MainTab,
     pub subpages: Vec<SubPage>,
+    pub origin: Option<(MainTab, Vec<SubPage>)>,
+    pub discover_pending: usize,
+    pub next_search: Option<u32>,
+    pub search_error: bool,
+    pub playback_error: Option<String>,
+    pub fetching_lyrics: bool,
+    pub lyrics_failed: bool,
+    pub fetching_comments: bool,
+    pub comments_failed: bool,
+    pub removed: Option<(usize, Track)>,
+    pub available: HashSet<u64>,
     pub loading_msg: Option<String>,
     pub toast_msg: Option<(String, f64)>,
 

@@ -54,8 +54,8 @@ case "$mode" in
     package)
         if [[ $# -gt 0 ]]; then
             for target in "$@"; do
-                if [[ "$target" != "aarch64-unknown-linux-gnu" ]]; then
-                    printf 'Unsupported target %s: CloudWave packages for Gizlet OS (aarch64-unknown-linux-gnu) for native TLS EAPI streaming and Runtime 1 background audio.\n' "$target" >&2
+                if [[ "$target" != "aarch64-unknown-linux-gnu" && "$target" != "wasm32-unknown-emscripten" ]]; then
+                    printf 'Unsupported target %s: CloudWave builds for Gizlet OS and the Gizlet browser player.\n' "$target" >&2
                     exit 2
                 fi
             done

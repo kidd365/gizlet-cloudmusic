@@ -13,7 +13,7 @@ pub fn build_theme(kind: ThemeKind, dynamic_accent: Option<Color>) -> Theme {
             outline: rgb(0x41354c),
             on_surface: rgb(0xf6f3f8),
             on_surface_variant: rgb(0xb4a7be),
-            faint: rgb(0x746980),
+            faint: rgb(0xb4a7be),
             primary: rgb(0xe8284a),
             primary_bright: rgb(0xff8ca2),
             on_primary: rgb(0xffffff),
@@ -32,7 +32,7 @@ pub fn build_theme(kind: ThemeKind, dynamic_accent: Option<Color>) -> Theme {
             outline: rgb(0x2e445e),
             on_surface: rgb(0xf0f7ff),
             on_surface_variant: rgb(0x9cb3cc),
-            faint: rgb(0x5e748d),
+            faint: rgb(0xa0b6ce),
             primary: rgb(0x1ee6a8),
             primary_bright: rgb(0x8fffe0),
             on_primary: rgb(0x051412),
@@ -51,7 +51,7 @@ pub fn build_theme(kind: ThemeKind, dynamic_accent: Option<Color>) -> Theme {
             outline: rgb(0x4a3f30),
             on_surface: rgb(0xf8f3eb),
             on_surface_variant: rgb(0xc2b5a2),
-            faint: rgb(0x7c7060),
+            faint: rgb(0xc2b5a2),
             primary: rgb(0xf2b84b),
             primary_bright: rgb(0xffe09c),
             on_primary: rgb(0x161005),
@@ -70,7 +70,7 @@ pub fn build_theme(kind: ThemeKind, dynamic_accent: Option<Color>) -> Theme {
             outline: rgb(0xd3d7e0),
             on_surface: rgb(0x15171e),
             on_surface_variant: rgb(0x585f6e),
-            faint: rgb(0x979eab),
+            faint: rgb(0x585f6e),
             primary: rgb(0xe6294b),
             primary_bright: rgb(0xff7890),
             on_primary: rgb(0xffffff),
@@ -90,5 +90,46 @@ pub fn build_theme(kind: ThemeKind, dynamic_accent: Option<Color>) -> Theme {
         }
     }
 
+    let mut primary = colors.primary;
+    let endpoint = if colors.dark { rgb(0xffffff) } else { rgb(0x000000) };
+    for _ in 0..16 {
+        if [colors.surface_variant, colors.surface, colors.background_top].iter().all(|surface| contrast(primary, *surface) >= 4.5) {
+            break;
+        }
+        primary = mix(primary, endpoint, 0.1);
+    }
+    colors = colors.with_primary(primary);
+    colors.on_primary = if contrast(primary, rgb(0xffffff)) >= 4.5 { rgb(0xffffff) } else { rgb(0x000000) };
     Theme::with_colors(colors).with_density(Density::compact())
+}
+
+fn contrast(first: Color, second: Color) -> f32 {
+    let linear = |value: u8| {
+        let channel = f32::from(value) / 255.0;
+        if channel <= 0.04045 { channel / 12.92 } else { ((channel + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = |color: Color| linear(color.r)*0.2126 + linear(color.g)*0.7152 + linear(color.b)*0.0722;
+    let left = luminance(first);
+    let right = luminance(second);
+    (left.max(right) + 0.05) / (left.min(right) + 0.05)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_contrast_across_all_themes_and_artwork() {
+        for theme in ThemeKind::ALL {
+            for accent in [None, Some(rgb(0x000000)), Some(rgb(0xffffff)), Some(rgb(0x0072ff)), Some(rgb(0xff1844))] {
+                let colors = build_theme(theme, accent).colors;
+                for background in [colors.surface, colors.surface_variant, colors.background_top] {
+                    for ink in [colors.primary, colors.faint, colors.on_surface, colors.on_surface_variant] {
+                        assert!(contrast(ink, background) >= 4.5, "{theme:?}: {}", contrast(ink, background));
+                    }
+                }
+                assert!(contrast(colors.primary, colors.on_primary) >= 4.5);
+            }
+        }
+    }
 }

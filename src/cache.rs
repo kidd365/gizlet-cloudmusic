@@ -1,4 +1,6 @@
-use crate::ncm::models::{AudioQuality, Track};
+use crate::ncm::models::{AudioQuality, Track, SongStreamInfo};
+use md5::{Digest, Md5};
+use std::sync::atomic::{AtomicU64, Ordering};
 use image::imageops::FilterType;
 use rayui::ffi::Color;
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,16 @@ pub struct OfflineTrackEntry {
     pub file_name: String,
     pub bytes: u64,
     pub last_used: u64,
+    #[serde(default)]
+    pub valid_until: u64,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub checksum: String,
+    #[serde(default)]
+    pub bitrate: u64,
+    #[serde(default)]
+    pub stored: u64,
 }
 
 pub struct CoverManager {
@@ -171,6 +183,8 @@ pub struct AudioCache {
     index_path: PathBuf,
     limit_bytes: Mutex<u64>,
     entries: Mutex<Vec<OfflineTrackEntry>>,
+    pub revision: AtomicU64,
+    generation: AtomicU64,
 }
 
 impl AudioCache {
@@ -182,17 +196,25 @@ impl AudioCache {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
-        entries.retain(|e| audio_dir.join(&e.file_name).is_file());
+        entries.retain(|entry| {
+            entry.file_name == format!("{}_{}.bin", entry.track.id, entry.quality.api_level())
+                && audio_dir.join(&entry.file_name).is_file()
+        });
         Arc::new(Self {
             audio_dir,
             index_path,
             limit_bytes: Mutex::new(limit_mb.max(64) * 1024 * 1024),
             entries: Mutex::new(entries),
+            revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         })
     }
 
     pub fn set_limit_mb(&self, limit_mb: u64) {
         *self.limit_bytes.lock().unwrap() = limit_mb.max(64) * 1024 * 1024;
+        let mut entries = self.entries.lock().unwrap();
+        self.prune_locked(&mut entries);
+        self.save_index_locked(&entries);
     }
 
     pub fn path_for(&self, song_id: u64, quality: AudioQuality) -> PathBuf {
@@ -200,41 +222,82 @@ impl AudioCache {
         self.audio_dir.join(name)
     }
 
-    pub fn record_cached(&self, track: Track, quality: AudioQuality, path: &Path) {
-        let bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if bytes < 1024 {
+    pub fn invalidate_pending(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn digest(path: &Path) -> Option<String> {
+        let mut file = fs::File::open(path).ok()?;
+        let mut digest = Md5::new();
+        std::io::copy(&mut file, &mut digest).ok()?;
+        Some(hex::encode(digest.finalize()))
+    }
+
+    pub fn record_cached(&self, track: Track, info: &SongStreamInfo, path: &Path, generation: u64) {
+        let quality = AudioQuality::from_api_level(&info.level);
+        let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        if bytes < 1024 || info.is_trial || !info.offline || info.valid_until <= now_secs() {
             return;
         }
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        if file_name.is_empty() {
-            return;
-        }
-        let now = now_secs();
+        let Some(checksum) = Self::digest(path) else { return };
         let mut list = self.entries.lock().unwrap();
-        if let Some(existing) = list.iter_mut().find(|e| e.file_name == file_name) {
-            existing.last_used = now;
-            existing.bytes = bytes;
-        } else {
-            list.push(OfflineTrackEntry {
-                track,
-                quality,
-                file_name,
-                bytes,
-                last_used: now,
-            });
+        if generation != self.generation.load(Ordering::SeqCst) {
+            return;
         }
+        let target = self.path_for(track.id, quality);
+        if fs::rename(path, &target).is_err() {
+            return;
+        }
+        let file_name = target.file_name().unwrap().to_string_lossy().into_owned();
+        list.retain(|entry| entry.file_name != file_name);
+        let now = now_secs();
+        list.push(OfflineTrackEntry {
+            track, quality, file_name, bytes, last_used: now,
+            valid_until: info.valid_until, format: info.format.clone(),
+            checksum, bitrate: info.bitrate, stored: now,
+        });
         self.prune_locked(&mut list);
         self.save_index_locked(&list);
+    }
+
+    pub fn lookup(&self, id: u64, quality: AudioQuality, fallback: bool) -> Option<SongStreamInfo> {
+        let now = now_secs();
+        let entry = {
+            let list = self.entries.lock().unwrap();
+            list.iter().filter(|entry| entry.track.id == id && (entry.quality == quality || fallback)
+                && entry.available(now))
+                .max_by_key(|entry| (entry.quality == quality, entry.last_used)).cloned()?
+        };
+        let path = self.audio_dir.join(&entry.file_name);
+        let valid = fs::metadata(&path).is_ok_and(|meta| meta.len() == entry.bytes)
+            && Self::digest(&path).as_ref() == Some(&entry.checksum);
+        let mut list = self.entries.lock().unwrap();
+        let index = list.iter().position(|saved| saved.file_name == entry.file_name && saved.checksum == entry.checksum)?;
+        if !valid {
+            list.remove(index);
+            let _ = fs::remove_file(path);
+            self.save_index_locked(&list);
+            return None;
+        }
+        list[index].last_used = now;
+        self.save_index_locked(&list);
+        Some(SongStreamInfo {
+            url: String::new(), level: entry.quality.api_level().to_owned(), format: entry.format,
+            bitrate: entry.bitrate, is_trial: false, offline: true, valid_until: entry.valid_until,
+        })
+    }
+
+    pub fn available_ids(&self) -> HashSet<u64> {
+        let now = now_secs();
+        self.entries.lock().unwrap().iter().filter(|entry| entry.available(now))
+            .map(|entry| entry.track.id).collect()
     }
 
     pub fn list_offline_tracks(&self) -> Vec<Track> {
         let mut list = self.entries.lock().unwrap();
         list.sort_by(|a, b| b.last_used.cmp(&a.last_used));
-        list.iter().map(|e| e.track.clone()).collect()
+        let mut seen = HashSet::new();
+        list.iter().filter(|entry| seen.insert(entry.track.id)).map(|entry| entry.track.clone()).collect()
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -242,6 +305,7 @@ impl AudioCache {
     }
 
     pub fn clear_all(&self) {
+        self.invalidate_pending();
         let mut list = self.entries.lock().unwrap();
         for e in list.drain(..) {
             let _ = fs::remove_file(self.audio_dir.join(&e.file_name));
@@ -249,7 +313,7 @@ impl AudioCache {
         if let Ok(read_dir) = fs::read_dir(&self.audio_dir) {
             for ent in read_dir.flatten() {
                 let p = ent.path();
-                if p.extension().is_some_and(|e| e == "bin" || e == "part") {
+                if p.extension().is_some_and(|e| e == "bin") {
                     let _ = fs::remove_file(p);
                 }
             }
@@ -273,8 +337,19 @@ impl AudioCache {
 
     fn save_index_locked(&self, list: &[OfflineTrackEntry]) {
         if let Ok(json) = serde_json::to_string_pretty(list) {
-            let _ = fs::write(&self.index_path, json);
+            let temporary = self.index_path.with_extension("tmp");
+            if fs::write(&temporary, json).is_ok() {
+                let _ = fs::rename(temporary, &self.index_path);
+            }
+            self.revision.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+impl OfflineTrackEntry {
+    fn available(&self, now: u64) -> bool {
+        self.stored > 0 && now >= self.stored && now < self.valid_until &&
+        self.bytes >= 1024 && !self.format.is_empty() && self.checksum.len() == 32
     }
 }
 
@@ -283,4 +358,49 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_respects_integrity_expiry_and_account_boundaries() {
+        let root = std::env::temp_dir().join(format!("cw-cache-{}", std::process::id()));
+        let owner = root.join("owner");
+        let cache = AudioCache::new(&owner, 64);
+        let track = Track {
+            id: 42, name: "Test".into(), artists: String::new(), artist_id: 0,
+            album: String::new(), album_id: 0, cover_url: String::new(),
+            duration_ms: 1000, fee: 0, is_cloud: false,
+        };
+        let mut info = SongStreamInfo {
+            url: String::new(), level: "standard".into(), format: "mp3".into(),
+            is_trial: true, valid_until: now_secs() + 1200, offline: true, bitrate: 128000,
+        };
+        let part = owner.join("test.part");
+        fs::write(&part, [4; 1500]).unwrap();
+        let generation = cache.invalidate_pending();
+        cache.record_cached(track.clone(), &info, &part, generation);
+        assert!(cache.available_ids().is_empty());
+        info.is_trial = false;
+        info.valid_until = now_secs().saturating_sub(1);
+        cache.record_cached(track.clone(), &info, &part, generation);
+        assert!(cache.available_ids().is_empty());
+        info.valid_until = now_secs() + 1200;
+        cache.clear_all();
+        cache.record_cached(track.clone(), &info, &part, generation);
+        assert!(cache.available_ids().is_empty());
+        cache.record_cached(track, &info, &part, cache.invalidate_pending());
+        let quality = AudioQuality::Standard;
+        assert!(AudioCache::new(&root.join("other"), 64).lookup(42, quality, true).is_none());
+        for _ in 0..10 {
+            let restored = AudioCache::new(&owner, 64);
+            assert!(restored.lookup(42, quality, false).unwrap().url.is_empty());
+        }
+        fs::write(cache.path_for(42, quality), [6; 1500]).unwrap();
+        assert!(cache.lookup(42, quality, false).is_none());
+        assert!(cache.list_offline_tracks().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
 }

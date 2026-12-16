@@ -151,6 +151,7 @@ pub struct PlaylistDetail {
     pub summary: PlaylistSummary,
     pub description: String,
     pub tracks: Vec<Track>,
+    pub remaining: Vec<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +211,8 @@ pub struct SongStreamInfo {
     pub level: String,
     pub format: String,
     pub is_trial: bool,
+    pub valid_until: u64,
+    pub offline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -274,6 +277,25 @@ pub struct SearchResults {
     pub albums: Vec<AlbumSummary>,
 }
 
+impl SearchResults {
+    pub fn append(&mut self, page: Self) -> usize {
+        fn extend_unique<Item>(list: &mut Vec<Item>, page: Vec<Item>, id: impl Fn(&Item) -> u64) -> usize {
+            let mut known: std::collections::HashSet<_> = list.iter().map(&id).collect();
+            let before = list.len();
+            list.extend(page.into_iter().filter(|item| known.insert(id(item))));
+            list.len() - before
+        }
+        extend_unique(&mut self.songs, page.songs, |item| item.id)
+            + extend_unique(&mut self.playlists, page.playlists, |item| item.id)
+            + extend_unique(&mut self.artists, page.artists, |item| item.id)
+            + extend_unique(&mut self.albums, page.albums, |item| item.id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.songs.len() + self.playlists.len() + self.artists.len() + self.albums.len()
+    }
+}
+
 pub fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     let inner = tag.trim();
     let (min_str, rest) = inner.split_once(':')?;
@@ -291,9 +313,9 @@ pub fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
         0 => 0,
         1 => frac_trim.parse::<u64>().ok()? * 100,
         2 => frac_trim.parse::<u64>().ok()? * 10,
-        _ => frac_trim[..3].parse::<u64>().ok()?,
+        _ => frac_trim.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(mins * 60_000 + secs * 1_000 + ms)
+    mins.checked_mul(60_000)?.checked_add(secs.checked_mul(1000)?)?.checked_add(ms)
 }
 
 fn parse_raw_lrc(raw: &str) -> Vec<(u64, String)> {
@@ -382,6 +404,21 @@ pub fn format_play_count(count: u64, english: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_pages_keep_order_and_drop_duplicates() {
+        let page = |first, last| SearchResults {
+            albums: (first..=last).map(|id| AlbumSummary {
+                id, name: id.to_string(), artist: String::new(), size: 0, cover_url: String::new(),
+            }).collect(),
+            ..Default::default()
+        };
+        let mut result = page(1, 40);
+        assert_eq!(result.append(page(40, 80)), 40);
+        assert_eq!(result.albums[40].id, 41);
+        assert_eq!(result.append(page(1, 40)), 0);
+        assert_eq!(result.len(), 80);
+    }
 
     #[test]
     fn parses_bilingual_synced_lyrics() {

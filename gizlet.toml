@@ -1,7 +1,7 @@
 id = "io.github.kidd365.cloudmusic"
 name = "云音"
-version = "0.1.0"
-description = "Stream NetEase Cloud Music on your Gizlet handheld with VIP QR login, synced lyrics, spectrum visualizer, cloud drive, and native background playback."
+version = "0.2.0"
+description = "Stream NetEase Cloud Music on Gizlet handhelds with QR sign-in, large lyrics and background playback. Try three original instrumental tracks in the web player."
 runtime = 1
 color = "#E8284A"
 kind = "app"
@@ -24,8 +24,8 @@ zh-CN = "云音"
 en = "CloudWave"
 
 [descriptions]
-zh-CN = "专为掌机打造的网易云音乐播放器，支持黑胶 VIP 扫码登录、全局后台听歌、实时音频频谱、双语歌词、每日推荐、私人漫游与云盘缓存。"
-en = "Stream NetEase Cloud Music on your handheld with VIP QR login, native background playback, live spectrum visualizer, synced lyrics, Daily 30, and Cloud Drive."
+zh-CN = "掌机端支持网易云音乐扫码登录、后台听歌、大字双语歌词、私人漫游与限时缓存。网页端可用手柄试听三首原创器乐曲。"
+en = "Stream NetEase Cloud Music on Gizlet handhelds with QR sign-in, large lyrics and background playback. Try three original instrumental tracks in the web player."
 
 [about]
 en = "store/about.en.md"
@@ -33,8 +33,8 @@ zh-CN = "store/about.zh-CN.md"
 
 [[controls]]
 button = "dpad"
-action = "Move focus; Left/Right seeks 10s on Now Playing"
-actions = { zh-CN = "移动焦点；播放页左右快退/快进 10 秒" }
+action = "Move focus, seek 10s on the progress bar or web player"
+actions = { zh-CN = "移动焦点，聚焦进度条或在网页端时左右快退、快进 10 秒" }
 
 [[controls]]
 button = "a"
@@ -48,35 +48,40 @@ actions = { zh-CN = "返回上一页或退出弹窗" }
 
 [[controls]]
 button = "x"
-action = "Like track, refresh, or open quick quality"
-actions = { zh-CN = "红心喜欢当前曲目、切换音质或刷新列表" }
+action = "Like or remove, delete input, web repeat mode"
+actions = { zh-CN = "歌单红心、队列移除、键盘退格，网页端切换循环" }
 
 [[controls]]
 button = "y"
-action = "Next track or switch lyrics/queue/comments view"
-actions = { zh-CN = "播放页切换歌词/队列/热评，或快速播放" }
+action = "Switch panel, keyboard language or web queue"
+actions = { zh-CN = "播放页切换歌词、队列和热评，键盘切换中英文，网页端切换队列" }
 
 [[controls]]
 button = "l"
-action = "Previous tab or previous track"
-actions = { zh-CN = "切换到上一个标签页" }
+action = "Previous tab or web track"
+actions = { zh-CN = "上一个标签页，网页端上一首" }
 
 [[controls]]
 button = "r"
-action = "Next tab or next track"
-actions = { zh-CN = "切换到下一个标签页" }
+action = "Next tab or web track"
+actions = { zh-CN = "下一个标签页，网页端下一首" }
 
 [[controls]]
 button = "start"
-action = "Open player menu, QR login, or phone push"
-actions = { zh-CN = "打开播放菜单、扫码登录或手机传词" }
+action = "Open menu, submit a search or play on web"
+actions = { zh-CN = "打开播放菜单或提交搜索，网页端播放或暂停" }
 
 [[controls]]
 button = "select"
-action = "Jump directly to Now Playing stage"
-actions = { zh-CN = "一键直达全屏正在播放舞台" }
+action = "Go to Now Playing or switch web queue"
+actions = { zh-CN = "直达正在播放，网页端切换队列" }
 
 [[packages]]
 target = "aarch64-unknown-linux-gnu"
 tier = "lite"
 entry = "bin/gizlet-cloudmusic"
+
+[[packages]]
+target = "wasm32-unknown-emscripten"
+tier = "full"
+entry = "index.html"

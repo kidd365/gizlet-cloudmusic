@@ -227,7 +227,6 @@ pub struct DecoderHandle {
     pub status: DecoderStatus,
     cmd_tx: mpsc::Sender<DecoderCmd>,
     cancel: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
 }
 
 impl DecoderHandle {
@@ -251,19 +250,20 @@ impl DecoderHandle {
         let s = status.clone();
         let c = Arc::clone(&cancel);
 
-        let join = thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name("ncm-decoder".into())
             .spawn(move || {
                 decoder_main(url, cache_path, ext_hint, r, s, cmd_rx, c, on_cached);
             })
-            .ok();
+        {
+            *status.error.lock().unwrap() = Some(error.to_string());
+        }
 
         Self {
             ring,
             status,
             cmd_tx,
             cancel,
-            join,
         }
     }
 
@@ -275,9 +275,6 @@ impl DecoderHandle {
         self.cancel.store(true, Ordering::Relaxed);
         self.ring.close();
         let _ = self.cmd_tx.send(DecoderCmd::Stop);
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
     }
 }
 
@@ -293,7 +290,7 @@ fn open_media_source(
     cancel: &Arc<AtomicBool>,
     on_cached: Option<Box<dyn FnOnce(PathBuf) + Send>>,
 ) -> Result<(Box<dyn MediaSource>, Option<thread::JoinHandle<()>>), String> {
-    if cache_path.is_file() && cache_path.metadata().is_ok_and(|m| m.len() > 1024) {
+    if url.is_empty() {
         let file = File::open(cache_path).map_err(|e| format!("Cache open failed: {e}"))?;
         return Ok((Box::new(file), None));
     }
@@ -301,11 +298,12 @@ fn open_media_source(
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let part_path = cache_path.with_extension("part");
+    static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
+    let serial = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+    let part_path = cache_path.with_extension(format!("{}-{serial}.part", std::process::id()));
     let writer = OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .open(&part_path)
         .map_err(|e| format!("Temp cache file error: {e}"))?;
     let reader = File::open(&part_path).map_err(|e| format!("Temp read error: {e}"))?;
@@ -323,7 +321,6 @@ fn open_media_source(
     let dl_state = Arc::clone(&state);
     let dl_cancel = Arc::clone(cancel);
     let dl_url = url.to_string();
-    let final_path = cache_path.clone();
     let dl_thread = thread::Builder::new()
         .name("ncm-stream-dl".into())
         .spawn(move || {
@@ -331,7 +328,6 @@ fn open_media_source(
                 dl_url,
                 writer,
                 part_path,
-                final_path,
                 dl_state,
                 dl_cancel,
                 on_cached,
@@ -354,7 +350,6 @@ fn stream_download(
     url: String,
     mut writer: File,
     part_path: PathBuf,
-    final_path: PathBuf,
     state: Arc<(Mutex<DownloadState>, Condvar)>,
     cancel: Arc<AtomicBool>,
     on_cached: Option<Box<dyn FnOnce(PathBuf) + Send>>,
@@ -399,11 +394,13 @@ fn stream_download(
         }
         match reader.read(&mut buf) {
             Ok(0) => {
-                success = true;
+                let written = state.0.lock().unwrap().written;
+                success = content_len.is_none_or(|total| total == written) && written > 0;
                 break;
             }
             Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
+                if let Err(error) = writer.write_all(&buf[..n]) {
+                    state.0.lock().unwrap().failed = Some(format!("Cache write error: {error}"));
                     break;
                 }
                 let (lock, cvar) = &*state;
@@ -420,21 +417,20 @@ fn stream_download(
             }
         }
     }
-    let _ = writer.flush();
+    success &= writer.flush().is_ok();
     drop(writer);
-
     if success && !cancel.load(Ordering::Relaxed) {
-        if fs::rename(&part_path, &final_path).is_ok() {
-            if let Some(cb) = on_cached {
-                cb(final_path);
-            }
+        if let Some(callback) = on_cached {
+            callback(part_path.clone());
         }
-    } else {
-        let _ = fs::remove_file(&part_path);
     }
+    let _ = fs::remove_file(&part_path);
 
     let (lock, cvar) = &*state;
     let mut st = lock.lock().unwrap();
+    if !success && st.failed.is_none() && !cancel.load(Ordering::Relaxed) {
+        st.failed = Some("Incomplete stream".to_string());
+    }
     st.done = true;
     cvar.notify_all();
 }
@@ -578,7 +574,10 @@ fn decoder_main(
                 decoder.reset();
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    *status.error.lock().unwrap() = Some(error.to_string());
+                }
                 ring.set_eof();
                 break;
             }
@@ -716,6 +715,33 @@ impl LinearStereoResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_does_not_wait_for_network() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (ready, received) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            socket.read(&mut request).unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 12000\r\n\r\n").unwrap();
+            ready.send(()).unwrap();
+            thread::sleep(Duration::from_millis(1200));
+        });
+        let path = std::env::temp_dir().join(format!("cw-stop-{}.bin", std::process::id()));
+        let mut decoder = DecoderHandle::spawn(format!("http://{address}/"), path, "wav".into(), 2.0, None);
+        received.recv_timeout(Duration::from_secs(4)).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let start = Instant::now();
+        decoder.stop();
+        let elapsed = start.elapsed();
+        println!("Decoder stop with 1.2s delayed response: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(50));
+        server.join().unwrap();
+    }
 
     #[test]
     fn resampler_48k_to_44k_produces_expected_length() {

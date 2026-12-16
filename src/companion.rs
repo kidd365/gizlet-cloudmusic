@@ -1,68 +1,57 @@
 use std::io::Read;
-use std::net::{TcpStream, UdpSocket};
+use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server};
 
 pub enum CompanionEvent {
     SearchQuery(String),
-    CookieUpdate(String),
+    Expired,
 }
 
 pub struct CompanionServer {
     pub url: String,
     stop: Arc<AtomicBool>,
-    join: Option<thread::JoinHandle<()>>,
+    pub expires: Instant,
 }
 
 impl CompanionServer {
     pub fn start(tx: mpsc::Sender<CompanionEvent>) -> Option<Self> {
-        let server = Server::http("0.0.0.0:0").ok()?;
+        let ip = local_lan_ip()?;
+        let server = Server::http(format!("{ip}:0")).ok()?;
         let port = server.server_addr().to_ip()?.port();
-        let ip = local_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-        let url = format!("http://{ip}:{port}/");
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).ok()?;
+        let token = hex::encode(nonce);
+        let url = format!("http://{ip}:{port}/#{token}");
         let stop = Arc::new(AtomicBool::new(false));
-        let stop_c = Arc::clone(&stop);
-
-        let join = thread::Builder::new()
+        let cancelled = Arc::clone(&stop);
+        let expires = Instant::now() + Duration::from_secs(120);
+        thread::Builder::new()
             .name("cloudwave-companion".into())
             .spawn(move || {
-                while !stop_c.load(Ordering::Relaxed) {
-                    match server.recv_timeout(Duration::from_millis(250)) {
+                while !cancelled.load(Ordering::Relaxed) && Instant::now() < expires {
+                    match server.recv_timeout(Duration::from_millis(150)) {
                         Ok(Some(req)) => {
-                            handle_request(req, &tx);
+                            if let Some(query) = handle_request(req, &token, expires, &cancelled) {
+                                let _ = tx.send(CompanionEvent::SearchQuery(query));
+                                return;
+                            }
                         }
                         Ok(None) => {}
                         Err(_) => break,
                     }
                 }
+                let _ = tx.send(CompanionEvent::Expired);
             })
-            .ok();
-
-        Some(Self { url, stop, join })
+            .ok()?;
+        Some(Self { url, stop, expires })
     }
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(port_str) = self
-            .url
-            .trim_start_matches("http://")
-            .trim_end_matches('/')
-            .split(':')
-            .nth(1)
-        {
-            if let Ok(port) = port_str.parse::<u16>() {
-                let _ = TcpStream::connect_timeout(
-                    &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                    Duration::from_millis(80),
-                );
-            }
-        }
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
     }
 }
 
@@ -72,56 +61,53 @@ impl Drop for CompanionServer {
     }
 }
 
-fn handle_request(mut req: tiny_http::Request, tx: &mpsc::Sender<CompanionEvent>) {
-    let url = req.url().to_string();
-    if *req.method() == Method::Get && (url == "/" || url.starts_with("/?")) {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchPush {
+    token: String,
+    query: String,
+}
+
+fn decode_search(body: &str, token: &str) -> Option<String> {
+    let push: SearchPush = serde_json::from_str(body).ok()?;
+    let query = push.query.trim();
+    (push.token == token && !query.is_empty() && query.chars().count() <= 80
+        && !query.chars().any(char::is_control)).then(|| query.to_owned())
+}
+
+fn handle_request(
+    mut req: tiny_http::Request,
+    token: &str,
+    expires: Instant,
+    cancelled: &AtomicBool,
+) -> Option<String> {
+    if *req.method() == Method::Get && req.url() == "/" {
         let mut resp = Response::from_string(HTML_PAGE);
-        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]) {
-            resp.add_header(h);
+        for (key, value) in [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+            ("Referrer-Policy", "no-referrer"),
+            ("X-Frame-Options", "DENY"),
+        ] {
+            resp.add_header(Header::from_bytes(key.as_bytes(), value.as_bytes()).unwrap());
         }
         let _ = req.respond(resp);
-        return;
+        return None;
     }
-
-    if *req.method() == Method::Post && url == "/api/push" {
+    let mut query = None;
+    if *req.method() == Method::Post && req.url() == "/api/push"
+        && matches!(req.body_length(), Some(1..=2048))
+    {
         let mut body = String::new();
-        let _ = req.as_reader().take(32 * 1024).read_to_string(&mut body);
-        let mut ok = false;
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
-            if let Some(q) = val.get("query").and_then(|v| v.as_str()) {
-                let q = q.trim();
-                if !q.is_empty() {
-                    let _ = tx.send(CompanionEvent::SearchQuery(q.to_string()));
-                    ok = true;
-                }
-            }
-            if let Some(c) = val.get("cookie").and_then(|v| v.as_str()) {
-                let c = c.trim();
-                if !c.is_empty() {
-                    let normalized = if c.contains('=') {
-                        c.to_string()
-                    } else {
-                        format!("MUSIC_U={c}")
-                    };
-                    let _ = tx.send(CompanionEvent::CookieUpdate(normalized));
-                    ok = true;
-                }
-            }
+        if req.as_reader().take(2049).read_to_string(&mut body).is_ok()
+            && !cancelled.load(Ordering::Relaxed) && Instant::now() < expires
+        {
+            query = decode_search(&body, token);
         }
-        let msg = if ok {
-            r#"{"ok":true}"#
-        } else {
-            r#"{"ok":false}"#
-        };
-        let mut resp = Response::from_string(msg);
-        if let Ok(h) = Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]) {
-            resp.add_header(h);
-        }
-        let _ = req.respond(resp);
-        return;
     }
-
-    let _ = req.respond(Response::from_string("Not Found").with_status_code(404));
+    let code = if query.is_some() { 200 } else { 400 };
+    let _ = req.respond(Response::empty(code));
+    query
 }
 
 fn local_lan_ip() -> Option<String> {
@@ -143,45 +129,57 @@ const HTML_PAGE: &str = r#"<!DOCTYPE html>
 <title>云音 CloudWave · 手机助手</title>
 <style>
   body { margin:0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:#0d0e14; color:#f4f5f8; padding:20px; }
-  .card { max-width:440px; margin:0 auto 18px; background:#181a24; border:1px solid #2b2f40; border-radius:18px; padding:18px; }
-  h1 { font-size:20px; margin:0 0 6px; color:#ff4d6d; }
-  h2 { font-size:16px; margin:0 0 10px; }
-  p { font-size:13px; color:#9ba3b4; margin:0 0 12px; line-height:1.5; }
-  input, textarea { width:100%; box-sizing:border-box; background:#0f1118; color:#fff; border:1px solid #32374a; border-radius:12px; padding:12px; font-size:15px; margin-bottom:10px; }
-  button { width:100%; background:#e8284a; color:#fff; border:none; border-radius:12px; padding:12px; font-size:15px; font-weight:600; cursor:pointer; }
-  button:active { opacity:0.85; }
-  .ok { color:#3ddc97; font-size:13px; margin-top:8px; min-height:18px; }
+  main { max-width:440px; margin:8vh auto; }
+  h1 { font-size:26px; margin:8px 0; }
+  p,label { line-height:1.6; color:#d3c9da; }
+  input,button { width:100%; box-sizing:border-box; border-radius:12px; font-size:17px; padding:15px; margin-top:10px; }
+  input { color:white; background:#241f2b; border:1px solid #887d95; }
+  button { background:#ff99aa; color:#220f18; border:0; font-weight:700; }
+  :focus-visible { outline:3px solid #ffe1e8; outline-offset:3px; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1>云音 · CloudWave 手机助手</h1>
-    <p>与掌机同一 Wi-Fi 下，可直接推送中文搜索词，或导入网易云 Cookie (MUSIC_U)。</p>
-  </div>
-  <div class="card">
-    <h2>发送搜索关键词 / Send Search</h2>
-    <input id="q" placeholder="输入歌名、歌手或歌单名..." />
-    <button onclick="sendSearch()">发送到掌机搜索</button>
-    <div id="qs" class="ok"></div>
-  </div>
-  <div class="card">
-    <h2>导入 Cookie / Import MUSIC_U</h2>
-    <textarea id="c" rows="3" placeholder="粘贴 MUSIC_U=... 或完整 Cookie"></textarea>
-    <button onclick="sendCookie()">登录此账号</button>
-    <div id="cs" class="ok"></div>
-  </div>
+  <main>
+    <h1>云音 · 手机传词</h1>
+    <p>请在两分钟内发送一次搜索词。仅在可信 Wi-Fi 下使用，请勿填写登录信息。</p>
+    <form>
+      <label>歌曲、歌手或歌单名<input id="query" required maxlength="80" autocomplete="off" autofocus></label>
+      <button>发送到掌机搜索</button>
+    </form>
+    <p role="status"></p>
+  </main>
 <script>
-async function post(payload, statusId) {
-  const el = document.getElementById(statusId);
-  el.textContent = '发送中...';
+const token = location.hash.slice(1);
+document.querySelector('form').onsubmit = async event => {
+  event.preventDefault();
+  const status = document.querySelector('[role=status]');
+  const button = document.querySelector('button');
+  const query = document.querySelector('input').value.trim();
+  if (!query) return;
+  button.disabled = true;
+  status.textContent = '正在发送…';
   try {
-    const r = await fetch('/api/push', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
-    const d = await r.json();
-    el.textContent = d.ok ? '已发送到掌机!' : '内容为空或无效';
-  } catch (e) { el.textContent = '连接失败: ' + e; }
-}
-function sendSearch() { post({ query: document.getElementById('q').value }, 'qs'); }
-function sendCookie() { post({ cookie: document.getElementById('c').value }, 'cs'); }
+    const reply = await fetch('/api/push', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,token})});
+    if (!reply.ok) throw new Error();
+    status.textContent = '已发送。再次搜索请重新扫码。';
+  } catch {
+    status.textContent = '连接失败，请检查 Wi-Fi 并重新扫码。';
+    button.disabled = false;
+  }
+};
 </script>
 </body>
 </html>"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paired_search_is_accepted() {
+        assert_eq!(decode_search(r#"{"query":" 周 ","token":"abc"}"#, "abc").as_deref(), Some("周"));
+        assert!(decode_search(r#"{"query":"test","token":"wrong"}"#, "abc").is_none());
+        assert!(decode_search(r#"{"query":"test","token":"abc","cookie":"unused"}"#, "abc").is_none());
+        assert!(decode_search(r#"{"query":"  ","token":"abc"}"#, "abc").is_none());
+    }
+}
