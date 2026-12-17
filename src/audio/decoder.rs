@@ -3,7 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -25,6 +25,7 @@ pub struct PcmRingBuffer {
 
 struct RingInner {
     buf: VecDeque<i16>,
+    seek: Option<f64>,
     eof: bool,
     closed: bool,
 }
@@ -34,6 +35,7 @@ impl PcmRingBuffer {
         Arc::new(Self {
             inner: Mutex::new(RingInner {
                 buf: VecDeque::with_capacity(RING_CAP_SAMPLES),
+                seek: None,
                 eof: false,
                 closed: false,
             }),
@@ -41,11 +43,20 @@ impl PcmRingBuffer {
         })
     }
 
-    pub fn clear(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.buf.clear();
-        g.eof = false;
+    pub fn seek(&self, seconds: f64) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.buf.clear();
+        inner.eof = false;
+        inner.seek = Some(seconds.max(0.0));
         self.space_available.notify_all();
+    }
+
+    fn take_seek(&self) -> Option<f64> {
+        let mut inner = self.inner.lock().unwrap();
+        while inner.eof && !inner.closed {
+            inner = self.space_available.wait(inner).unwrap();
+        }
+        inner.seek.take()
     }
 
     pub fn close(&self) {
@@ -55,8 +66,8 @@ impl PcmRingBuffer {
     }
 
     pub fn set_eof(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.eof = true;
+        let mut inner = self.inner.lock().unwrap();
+        inner.eof = inner.seek.is_none();
     }
 
     pub fn push_blocking(&self, samples: &[i16], cancel: &AtomicBool) -> bool {
@@ -76,6 +87,9 @@ impl PcmRingBuffer {
             if g.closed || cancel.load(Ordering::Relaxed) {
                 return false;
             }
+            if g.seek.is_some() {
+                return true;
+            }
             let room = RING_CAP_SAMPLES.saturating_sub(g.buf.len());
             let take = room.min(samples.len() - offset);
             g.buf.extend(&samples[offset..offset + take]);
@@ -84,17 +98,19 @@ impl PcmRingBuffer {
         true
     }
 
-    pub fn pop_chunk(&self, dst: &mut [i16]) -> (usize, bool) {
-        let mut g = self.inner.lock().unwrap();
-        let avail = g.buf.len().min(dst.len());
-        for slot in dst.iter_mut().take(avail) {
-            *slot = g.buf.pop_front().unwrap_or(0);
+    pub fn try_refill(&self, pending: &mut VecDeque<i16>, minimum: usize) -> bool {
+        let Ok(mut inner) = self.inner.try_lock() else {
+            return false;
+        };
+        if !inner.eof && inner.buf.len() < minimum {
+            return false;
         }
-        let finished = g.eof && g.buf.is_empty();
-        if avail > 0 {
+        let count = inner.buf.len().min(pending.capacity() - pending.len());
+        if count > 0 {
+            pending.extend(inner.buf.drain(..count));
             self.space_available.notify_one();
         }
-        (avail, finished)
+        inner.eof && inner.buf.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -195,16 +211,10 @@ impl MediaSource for ProgressiveMediaSource {
     }
 }
 
-pub enum DecoderCmd {
-    Seek(f64),
-    Stop,
-}
-
 #[derive(Clone)]
 pub struct DecoderStatus {
     pub duration_secs: Arc<AtomicU64>,
     pub played_frames: Arc<AtomicU64>,
-    pub buffering: Arc<AtomicBool>,
     pub error: Arc<Mutex<Option<String>>>,
 }
 
@@ -225,7 +235,6 @@ impl DecoderStatus {
 pub struct DecoderHandle {
     pub ring: Arc<PcmRingBuffer>,
     pub status: DecoderStatus,
-    cmd_tx: mpsc::Sender<DecoderCmd>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -242,10 +251,8 @@ impl DecoderHandle {
         let status = DecoderStatus {
             duration_secs: Arc::new(AtomicU64::new(initial_duration_secs.to_bits())),
             played_frames: Arc::new(AtomicU64::new(0)),
-            buffering: Arc::new(AtomicBool::new(true)),
             error: Arc::new(Mutex::new(None)),
         };
-        let (cmd_tx, cmd_rx) = mpsc::channel();
         let r = Arc::clone(&ring);
         let s = status.clone();
         let c = Arc::clone(&cancel);
@@ -253,7 +260,7 @@ impl DecoderHandle {
         if let Err(error) = thread::Builder::new()
             .name("ncm-decoder".into())
             .spawn(move || {
-                decoder_main(url, cache_path, ext_hint, r, s, cmd_rx, c, on_cached);
+                decoder_main(url, cache_path, ext_hint, r, s, c, on_cached);
             })
         {
             *status.error.lock().unwrap() = Some(error.to_string());
@@ -262,19 +269,13 @@ impl DecoderHandle {
         Self {
             ring,
             status,
-            cmd_tx,
             cancel,
         }
-    }
-
-    pub fn seek(&self, seconds: f64) {
-        let _ = self.cmd_tx.send(DecoderCmd::Seek(seconds.max(0.0)));
     }
 
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         self.ring.close();
-        let _ = self.cmd_tx.send(DecoderCmd::Stop);
     }
 }
 
@@ -435,14 +436,12 @@ fn stream_download(
     cvar.notify_all();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decoder_main(
     url: String,
     cache_path: PathBuf,
     ext_hint: String,
     ring: Arc<PcmRingBuffer>,
     status: DecoderStatus,
-    cmd_rx: mpsc::Receiver<DecoderCmd>,
     cancel: Arc<AtomicBool>,
     on_cached: Option<Box<dyn FnOnce(PathBuf) + Send>>,
 ) {
@@ -450,8 +449,6 @@ fn decoder_main(
         Ok(pair) => pair,
         Err(e) => {
             *status.error.lock().unwrap() = Some(e);
-            status.buffering.store(false, Ordering::Relaxed);
-            ring.set_eof();
             return;
         }
     };
@@ -471,8 +468,6 @@ fn decoder_main(
         Ok(p) => p,
         Err(e) => {
             *status.error.lock().unwrap() = Some(format!("Audio probe error: {e}"));
-            status.buffering.store(false, Ordering::Relaxed);
-            ring.set_eof();
             if let Some(t) = dl_thread {
                 cancel.store(true, Ordering::Relaxed);
                 let _ = t.join();
@@ -489,8 +484,6 @@ fn decoder_main(
         .cloned()
     else {
         *status.error.lock().unwrap() = Some("No audio track found".into());
-        status.buffering.store(false, Ordering::Relaxed);
-        ring.set_eof();
         return;
     };
 
@@ -510,8 +503,6 @@ fn decoder_main(
         Ok(d) => d,
         Err(e) => {
             *status.error.lock().unwrap() = Some(format!("Codec error: {e}"));
-            status.buffering.store(false, Ordering::Relaxed);
-            ring.set_eof();
             return;
         }
     };
@@ -519,44 +510,30 @@ fn decoder_main(
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
     let mut resampler = LinearStereoResampler::new();
     let mut pcm_out = Vec::with_capacity(8192);
-    let mut first_audio = true;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
 
-        // Process pending seek/stop commands
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                DecoderCmd::Stop => {
-                    cancel.store(true, Ordering::Relaxed);
-                    break;
-                }
-                DecoderCmd::Seek(secs) => {
-                    let s = secs.max(0.0);
-                    let target_time = Time::from(s);
-                    if let Ok(seeked) = format.seek(
-                        SeekMode::Coarse,
-                        SeekTo::Time {
-                            time: target_time,
-                            track_id: Some(track_id),
-                        },
-                    ) {
-                        decoder.reset();
-                        resampler.reset();
-                        ring.clear();
-                        let actual_secs = time_base
-                            .map(|tb| {
-                                let t = tb.calc_time(seeked.actual_ts);
-                                t.seconds as f64 + t.frac
-                            })
-                            .unwrap_or(s);
-                        let new_frames = (actual_secs * OUTPUT_SAMPLE_RATE as f64) as u64;
-                        status.played_frames.store(new_frames, Ordering::Relaxed);
-                    }
-                }
+        if let Some(seconds) = ring.take_seek() {
+            let target = SeekTo::Time {
+                time: Time::from(seconds),
+                track_id: Some(track_id),
+            };
+            if let Ok(seeked) = format.seek(SeekMode::Coarse, target) {
+                decoder.reset();
+                resampler.reset();
+                let actual_secs = time_base
+                    .map(|base| {
+                        let time = base.calc_time(seeked.actual_ts);
+                        time.seconds as f64 + time.frac
+                    })
+                    .unwrap_or(seconds);
+                let new_frames = (actual_secs * OUTPUT_SAMPLE_RATE as f64) as u64;
+                status.played_frames.store(new_frames, Ordering::Relaxed);
             }
+            continue;
         }
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -568,7 +545,7 @@ fn decoder_main(
                 if err.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
                 ring.set_eof();
-                break;
+                continue;
             }
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -578,7 +555,6 @@ fn decoder_main(
                 if !cancel.load(Ordering::Relaxed) {
                     *status.error.lock().unwrap() = Some(error.to_string());
                 }
-                ring.set_eof();
                 break;
             }
         };
@@ -606,23 +582,20 @@ fn decoder_main(
                 pcm_out.clear();
                 resampler.push_and_resample(sbuf.samples(), src_ch, src_rate, &mut pcm_out);
 
-                if first_audio && !pcm_out.is_empty() {
-                    first_audio = false;
-                    status.buffering.store(false, Ordering::Relaxed);
-                }
                 if !pcm_out.is_empty() && !ring.push_blocking(&pcm_out, &cancel) {
                     break;
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => {
-                ring.set_eof();
+            Err(error) => {
+                if !cancel.load(Ordering::Relaxed) {
+                    *status.error.lock().unwrap() = Some(error.to_string());
+                }
                 break;
             }
         }
     }
 
-    status.buffering.store(false, Ordering::Relaxed);
     if let Some(t) = dl_thread {
         let _ = t.join();
     }
@@ -715,6 +688,27 @@ impl LinearStereoResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn seeking_discards_old_packets_and_stale_eof() {
+        let ring = PcmRingBuffer::new();
+        let cancel = AtomicBool::new(false);
+        assert!(ring.push_blocking(&[1, 2], &cancel));
+        ring.set_eof();
+        ring.seek(2.0);
+        ring.seek(3.0);
+        assert!(ring.push_blocking(&[3, 4], &cancel));
+        ring.set_eof();
+        let mut pending = VecDeque::with_capacity(4);
+        assert!(!ring.try_refill(&mut pending, 0));
+        assert!(pending.is_empty());
+        assert_eq!(ring.take_seek(), Some(3.0));
+        assert!(ring.push_blocking(&[5, 6], &cancel));
+        ring.set_eof();
+        assert!(ring.try_refill(&mut pending, 0));
+        assert_eq!(pending, [5, 6]);
+    }
 
     #[test]
     fn stopping_does_not_wait_for_network() {

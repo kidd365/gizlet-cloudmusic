@@ -1,6 +1,6 @@
 id = "io.github.kidd365.cloudmusic"
 name = "云音"
-version = "0.2.0"
+version = "0.2.1"
 description = "Stream NetEase Cloud Music on Gizlet handhelds with QR sign-in, large lyrics and background playback. Try three original instrumental tracks in the web player."
 runtime = 1
 color = "#E8284A"

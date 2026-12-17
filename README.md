@@ -15,6 +15,8 @@ Avant-garde Rust NetEase Cloud Music player for Gizlet OS handhelds (R36S / R36M
 
 ## Playing music
 
+While CloudWave is hidden or the FN menu has focus, local gamepad actions cannot control the player. Use the system media controls to pause, resume, seek, or switch tracks. Release held buttons when returning to CloudWave. Audio runs on the device callback and normally buffers 200 ms of decoded audio before starting or recovering from an interruption.
+
 On Gizlet OS, use L/R to switch tabs, A to confirm, and B to return to the originating list. Focus the progress bar to seek in ten-second steps. Y cycles lyrics, queue, and comments. X removes a queue item with an undo action. Enable large lyrics at the bottom of Settings. Changing the default quality in Settings affects the next track. The player can switch sources in place. Source quality labels describe the incoming stream, with 44.1 kHz 16-bit stereo output to the audio API.
 
 Sign in only with the NetEase mobile app's QR scanner. The phone companion accepts one short search query per QR code over HTTP on trusted Wi-Fi. Pairing ends after two minutes or when dismissed. Never send passwords or login credentials.
@@ -39,4 +41,4 @@ Run inside WSL or Linux from the repository root:
 - **Release route**: GitHub (`kidd365/gizlet-cloudmusic`) via `.github/workflows/store-ci.yml` (`store-channels.yml@latest`). Pushes to `main` publish `<version>-dev.<run>` to the Store `dev` channel; tags `v<version>` publish stable releases.
 - **Saves and cache**. The active session stays in `GIZLET_SAVE_DIR/session.json` (mode 0600). Since 0.2.0 each profile has its own `accounts/<uid>/state.json` and cache directory under `XDG_CACHE_HOME/cloudmusic` or `GIZLET_SAVE_DIR/cache`. Guest data uses UID 0. Existing state and cache migrate at first launch. Sign out to return to guest mode, optionally clearing the account's local history and audio.
 - **Offline availability**. Only completed, eligible streams with a valid time window and intact local data can start offline. The window is limited by the service's stream expiry, up to one day. Previews do not become offline tracks. Older entries need online validation. Check Library → Cache before disconnecting.
-- **Diagnostics**. Set `CLOUDWAVE_AUDIO_STATS=1` to print stream refill misses on exit. This counter measures data availability at refill time and does not measure audible gaps.
+- **Diagnostics**. Set `CLOUDWAVE_AUDIO_STATS=1` to print stream refill misses on exit. The counter records transitions from playback to rebuffering when the audio callback runs out of decoded samples. It excludes initial buffering, pauses and normal track endings. It cannot detect audio output problems downstream of the callback.

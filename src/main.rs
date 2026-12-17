@@ -17,7 +17,7 @@ use ncm::models::{AudioQuality, PlayMode, QrPollState, SearchKind, Track};
 use ncm::NcmClient;
 use pinyin::{Dictionary, SearchEditor};
 use rayui::media::{Action as MediaAction, Command as MediaCommand, Info as MediaInfo, Item as MediaItem, Session as MediaSession, State as MediaState};
-use rayui::platform::input::{Button, Controls};
+use rayui::platform::input::{Controls, Input};
 use rayui::prelude::*;
 use state::{MainTab, Msg, Overlay, PlayingRightView, SubPage, UiModel, WorkerMsg};
 use store::{AppStateFile, LangPref, SessionFile, Store, ThemeKind, VisualizerKind};
@@ -43,19 +43,29 @@ fn install_signal_handlers() {
 }
 
 #[derive(Default)]
-struct SelectWatcher {
+struct LocalControls {
     controls: Option<Controls>,
-    was_down: bool,
+    ready: bool,
+    enabled: bool,
 }
 
-impl SelectWatcher {
-    fn poll_pressed(&mut self, now: f64) -> bool {
-        let controls = self.controls.get_or_insert_with(Controls::default);
-        let raw = controls.read_raw(now);
-        let down = raw.pad.down(Button::Select) || raw.keys.down(Button::Select);
-        let pressed = down && !self.was_down;
-        self.was_down = down;
-        pressed
+impl LocalControls {
+    fn poll_select(&mut self, now: f64, foreground: bool) -> bool {
+        let input = foreground.then(|| {
+            self.controls.get_or_insert_with(Controls::default).read(0.0, now, 1.0)
+        });
+        self.filter(input.as_ref())
+    }
+
+    fn filter(&mut self, input: Option<&Input>) -> bool {
+        let Some(input) = input else {
+            self.ready = false;
+            self.enabled = false;
+            return false;
+        };
+        self.enabled = self.ready;
+        self.ready |= !input.busy;
+        self.enabled && input.actions.contains(&Action::Select)
     }
 }
 
@@ -88,7 +98,7 @@ struct CloudWaveApp {
     audio: AudioEngine,
     dict: Option<Dictionary>,
     media: MediaSession,
-    select_watcher: SelectWatcher,
+    local_controls: LocalControls,
 
     worker_tx: mpsc::Sender<WorkerMsg>,
     worker_rx: mpsc::Receiver<WorkerMsg>,
@@ -213,7 +223,7 @@ impl CloudWaveApp {
             audio: AudioEngine::new(),
             dict,
             media,
-            select_watcher: SelectWatcher::default(),
+            local_controls: LocalControls::default(),
             worker_tx,
             worker_rx,
             companion: None,
@@ -1054,7 +1064,7 @@ impl App for CloudWaveApp {
 
     fn sounds(&self) -> bool {
         // Keep audio device owned by AudioEngine cleanly without SFX conflicts while playing
-        self.audio.status == PlaybackStatus::Stopped
+        self.local_controls.enabled && self.audio.status == PlaybackStatus::Stopped
     }
 
     fn seed_text(&self) -> Vec<String> {
@@ -1076,6 +1086,8 @@ impl App for CloudWaveApp {
         }
 
         let is_hidden = unsafe { rayui::ffi::IsWindowHidden() };
+        let foreground = !is_hidden && unsafe { rayui::ffi::IsWindowFocused() };
+        let select_pressed = self.local_controls.poll_select(cx.now, foreground);
         let mut redraw = self.was_hidden && !is_hidden;
         self.was_hidden = is_hidden;
 
@@ -1232,7 +1244,7 @@ impl App for CloudWaveApp {
         }
 
         // 9. SELECT button shortcut -> jump directly to Now Playing stage
-        if self.model.overlay.is_none() && self.model.loading_msg.is_none() && self.select_watcher.poll_pressed(cx.now) {
+        if select_pressed && self.model.overlay.is_none() && self.model.loading_msg.is_none() {
             self.show_player();
             redraw = true;
         }
@@ -1264,6 +1276,9 @@ impl App for CloudWaveApp {
     }
 
     fn view(&self) -> Element<Msg> {
+        if self.was_hidden {
+            return spacer().fill();
+        }
         let accent = if self.model.settings.dynamic_cover_accent {
             self.active_cover_accent
         } else {
@@ -1283,6 +1298,9 @@ impl App for CloudWaveApp {
     }
 
     fn update(&mut self, msg: Msg, cx: &mut Cx) {
+        if !self.local_controls.enabled {
+            return;
+        }
         let eng = self.english();
         match msg {
             Msg::SelectTab(idx) => {
@@ -1843,4 +1861,31 @@ impl Drop for CloudWaveApp {
 fn main() {
     install_signal_handlers();
     rayui::run(CloudWaveApp::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_controls_wait_for_release_after_focus_loss() {
+        let mut controls = LocalControls::default();
+        let idle = Input::default();
+        let held = Input {
+            busy: true,
+            actions: vec![Action::Activate, Action::Select],
+            ..Input::default()
+        };
+        controls.filter(Some(&idle));
+        assert!(controls.filter(Some(&held)));
+        assert!(controls.enabled);
+        assert!(!controls.filter(None));
+        assert!(!controls.enabled);
+        assert!(!controls.filter(Some(&held)));
+        assert!(!controls.enabled);
+        assert!(!controls.filter(Some(&idle)));
+        assert!(!controls.enabled);
+        assert!(controls.filter(Some(&held)));
+        assert!(controls.enabled);
+    }
 }
