@@ -1,31 +1,46 @@
 mod audio;
 mod cache;
 mod companion;
+mod device;
+mod files;
+#[cfg(test)]
+mod integration;
+mod lists;
+mod local;
+mod matching;
 mod ncm;
+mod network;
+mod personal;
 mod pinyin;
 mod qr;
+mod queue;
 mod state;
 mod store;
 mod theme;
+mod transport;
 mod ui;
 
-use audio::{AudioEngine, PlaybackStatus};
 use audio::decoder::DecoderHandle;
+use audio::{AudioEngine, PlaybackStatus};
 use cache::{AudioCache, CoverManager};
 use companion::{CompanionEvent, CompanionServer};
+use local::browse::{self, Filter};
 use ncm::models::{AudioQuality, PlayMode, QrPollState, SearchKind, Track};
 use ncm::NcmClient;
 use pinyin::{Dictionary, SearchEditor};
-use rayui::media::{Action as MediaAction, Command as MediaCommand, Info as MediaInfo, Item as MediaItem, Session as MediaSession, State as MediaState};
+use rayui::media::{
+    Action as MediaAction, Command as MediaCommand, Info as MediaInfo, Item as MediaItem,
+    Session as MediaSession, State as MediaState,
+};
 use rayui::platform::input::{Controls, Input};
 use rayui::prelude::*;
 use state::{MainTab, Msg, Overlay, PlayingRightView, SubPage, UiModel, WorkerMsg};
-use store::{AppStateFile, LangPref, SessionFile, Store, ThemeKind, VisualizerKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
+use store::{AppStateFile, LangPref, SessionFile, Store, ThemeKind, VisualizerKind};
 
 static EXIT_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -44,6 +59,7 @@ fn install_signal_handlers() {
 
 #[derive(Default)]
 struct LocalControls {
+    line_step: i8,
     controls: Option<Controls>,
     ready: bool,
     enabled: bool,
@@ -64,6 +80,13 @@ impl LocalControls {
             return false;
         };
         self.enabled = self.ready;
+        self.line_step = if self.enabled && input.actions.contains(&Action::Move(Dir::Up)) {
+            -1
+        } else if self.enabled && input.actions.contains(&Action::Move(Dir::Down)) {
+            1
+        } else {
+            0
+        };
         self.ready |= !input.busy;
         self.enabled && input.actions.contains(&Action::Select)
     }
@@ -77,6 +100,16 @@ struct PendingQuality {
 }
 
 struct CloudWaveApp {
+    device: device::Monitor,
+    activity: personal::Activity,
+    transition: transport::Transition,
+    network: network::Recovery,
+    network_poll: Option<Instant>,
+    shuffle: queue::Shuffle,
+    naming: Option<Option<usize>>,
+    card_poll: Instant,
+    scan_id: u64,
+    discover_started: bool,
     model: UiModel,
     root: Store,
     login_client: Option<NcmClient>,
@@ -124,6 +157,12 @@ struct CloudWaveApp {
 impl CloudWaveApp {
     fn new() -> Self {
         let root = Store::open();
+        let mut app = Self::from_store(root);
+        app.poll_card();
+        app
+    }
+
+    fn from_store(root: Store) -> Self {
         let session = root.load_session();
         let uid = session.profile.as_ref().map_or(0, |profile| profile.uid);
         root.migrate(uid);
@@ -155,6 +194,28 @@ impl CloudWaveApp {
         );
 
         let model = UiModel {
+            batch: Default::default(),
+            source_spec: None,
+            device_output: None,
+            private: false,
+            preview: None,
+            saving_power: false,
+            transport: Default::default(),
+            album_page: false,
+            by_size: false,
+            only_available: false,
+            cache_summary: audio_cache.summary(),
+            network: None,
+            results: Default::default(),
+            page: 0,
+            queue_page: saved_state.queue_index / browse::PAGE * browse::PAGE,
+            card: None,
+            catalog: Default::default(),
+            library: saved_state.library,
+            scanning: false,
+            scan_error: false,
+            file_cover: None,
+            resume_ms: saved_state.resume_ms,
             tab: MainTab::Discover,
             origin: None,
             discover_pending: 0,
@@ -202,6 +263,16 @@ impl CloudWaveApp {
         };
 
         let mut app = Self {
+            device: Default::default(),
+            activity: Default::default(),
+            transition: Default::default(),
+            network: Default::default(),
+            network_poll: None,
+            shuffle: Default::default(),
+            naming: None,
+            card_poll: Instant::now(),
+            scan_id: 0,
+            discover_started: false,
             root,
             login_client: None,
             login_inflight: false,
@@ -244,10 +315,8 @@ impl CloudWaveApp {
             now: 0.0,
         };
 
-        app.spawn_discover_fetch();
-        if app.ncm.is_logged_in() {
-            app.spawn_profile_fetch();
-        }
+        audio::decoder::set_quality(app.model.settings.sound.high_quality);
+        app.open_start_page();
         app
     }
 
@@ -260,7 +329,10 @@ impl CloudWaveApp {
     }
 
     fn save_state_now(&mut self) {
-        let state = AppStateFile {
+        self.remember_position();
+        let mut state = AppStateFile {
+            library: self.model.library.clone(),
+            resume_ms: self.model.resume_ms,
             settings: self.model.settings.clone(),
             play_mode: self.model.play_mode,
             queue: self.model.queue.clone(),
@@ -269,6 +341,7 @@ impl CloudWaveApp {
             search_history: self.model.search_history.clone(),
             liked_ids: self.model.liked_ids.iter().copied().collect(),
         };
+        self.activity.freeze(&mut state);
         self.store.save_state(&state);
         self.state_dirty = false;
         self.last_state_save = Instant::now();
@@ -283,6 +356,7 @@ impl CloudWaveApp {
     }
 
     fn spawn_discover_fetch(&mut self) {
+        self.discover_started = true;
         if self.model.discover_pending != 0 {
             return;
         }
@@ -310,6 +384,7 @@ impl CloudWaveApp {
     }
 
     fn switch_account(&mut self, client: NcmClient, profile: Option<ncm::models::UserProfile>, clear: bool) {
+        self.remember_position();
         self.stop_playback();
         self.media.end();
         self.close_overlay();
@@ -322,6 +397,20 @@ impl CloudWaveApp {
         let uid = profile.as_ref().map_or(0, |user| user.uid);
         self.store = self.root.account(uid);
         let saved = self.store.load_state();
+        self.model.settings = saved.settings;
+        self.model.private = false;
+        self.model.preview = None;
+        self.activity = Default::default();
+        audio::decoder::set_quality(self.model.settings.sound.high_quality);
+        self.model.transport = Default::default();
+        self.model.source_spec = None;
+        self.shuffle = Default::default();
+        self.naming = None;
+        self.model.results = Default::default();
+        self.model.library = saved.library;
+        self.model.resume_ms = saved.resume_ms;
+        self.model.file_cover = None;
+        self.model.catalog = Default::default();
         self.ncm = client;
         (self.worker_tx, self.worker_rx) = mpsc::channel();
         self.model.profile = profile;
@@ -338,7 +427,18 @@ impl CloudWaveApp {
         self.model.next_search = None;
         self.model.search_error = false;
         self.model.queue = saved.queue;
-        self.model.queue_index = saved.queue_index.min(self.model.queue.len().saturating_sub(1));
+        self.model.queue_index = saved
+            .queue_index
+            .min(self.model.queue.len().saturating_sub(1));
+        self.model.page = 0;
+        self.model.queue_page = browse::turn(0, 0, self.model.queue.len(), self.model.queue_index);
+        self.model.album_page = false;
+        self.model.only_available = false;
+        self.model.by_size = false;
+        self.last_media_track_id = None;
+        self.last_media_art = None;
+        self.last_media_queue_len = 0;
+        self.media_offset = 0;
         self.model.play_mode = saved.play_mode;
         self.model.is_fm_mode = false;
         self.model.recent_tracks = saved.recent_tracks;
@@ -363,9 +463,14 @@ impl CloudWaveApp {
         self.active_cover_path = None;
         self.active_cover_accent = None;
         self.covers = CoverManager::new(&self.store.cache_dir);
-        self.audio_cache = AudioCache::new(&self.store.cache_dir, self.model.settings.cache_limit_mb);
+        self.audio_cache =
+            AudioCache::new(&self.store.cache_dir, self.model.settings.cache_limit_mb);
         self.refresh_cache();
-        self.spawn_discover_fetch();
+        self.rescan();
+        self.discover_started = false;
+        if self.model.settings.start == local::StartPage::Discover {
+            self.spawn_discover_fetch();
+        }
         if self.ncm.is_logged_in() {
             self.spawn_profile_fetch();
         }
@@ -376,6 +481,22 @@ impl CloudWaveApp {
         self.last_cache_revision = self.audio_cache.revision.load(Ordering::Relaxed);
         self.model.offline_tracks = self.audio_cache.list_offline_tracks();
         self.model.available = self.audio_cache.available_ids();
+        self.model.cache_summary = self.audio_cache.summary();
+        if self.model.only_available {
+            self.model
+                .offline_tracks
+                .retain(|track| self.model.available.contains(&track.id));
+        }
+        if self.model.by_size {
+            self.model.offline_tracks.sort_by_key(|track| {
+                std::cmp::Reverse(
+                    self.model
+                        .cache_summary
+                        .get(&track.id)
+                        .map_or(0, |pair| pair.0),
+                )
+            });
+        }
         self.model.cache_bytes = self.audio_cache.total_bytes();
         self.last_availability = Instant::now();
     }
@@ -410,13 +531,22 @@ impl CloudWaveApp {
     }
 
     fn pause_playback(&mut self) {
+        self.cancel_transition();
+        self.network.retry = None;
         self.cancel_fm();
         self.audio.pause();
+        self.remember_position();
+        self.state_dirty = true;
     }
 
     fn stop_playback(&mut self) {
+        self.model.results.request = Default::default();
+        self.model.results.pending = false;
+        self.cancel_transition();
+        self.network.retry = None;
         self.cancel_fm();
         self.serial = self.serial.wrapping_add(1);
+        self.content_serial = self.serial;
         self.audio_cache.invalidate_pending();
         self.pending_quality = None;
         self.quality_request = None;
@@ -431,11 +561,26 @@ impl CloudWaveApp {
     }
 
     fn start_playing_index(&mut self, index: usize, _now: f64) {
+        self.shuffle = Default::default();
+        self.start_at(index, 0);
+    }
+
+    fn start_at(&mut self, index: usize, resume_ms: u64) {
         if index >= self.model.queue.len() {
             return;
         }
         self.stop_playback();
+        self.network = Default::default();
         self.model.queue_index = index;
+        self.model.queue_page = browse::turn(0, 0, self.model.queue.len(), index);
+        self.model.resume_ms = resume_ms;
+        self.model.source_spec = None;
+        self.model.transport.point = None;
+        self.model.transport.end = None;
+        self.audio.volume(1.);
+        self.model.results = Default::default();
+        self.model.file_cover = None;
+        self.model.playback_error = None;
         self.state_dirty = true;
         self.model.lyrics.clear();
         self.model.comments.clear();
@@ -448,12 +593,20 @@ impl CloudWaveApp {
         self.active_cover_accent = None;
         self.audio.status = PlaybackStatus::Loading;
         self.model.stream_badge.clear();
-        self.request_stream(self.model.settings.quality, false);
+        if self.model.queue[index].local.is_some() {
+            self.play_file(self.model.queue[index].clone());
+        } else {
+            self.request_stream(self.model.preferred_quality(), false);
+        }
         self.content_serial = self.serial;
         self.sync_media_session(true);
     }
 
     fn request_stream(&mut self, quality: AudioQuality, switching: bool) {
+        self.cancel_transition();
+        if self.current_file().is_some() {
+            return;
+        }
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         self.pending_quality = None;
@@ -487,22 +640,31 @@ impl CloudWaveApp {
         let position = self.audio.position();
         let paused = self.audio.status == PlaybackStatus::Paused;
         self.audio.activate(candidate.decoder, paused);
+        self.set_effects();
         if position > 0.0 {
             self.audio.seek(position);
         }
         self.model.stream_badge = candidate.badge;
-        self.model.settings.quality = candidate.quality;
+        self.model.retain_quality(candidate.quality);
         self.state_dirty = true;
         self.sync_media_session(true);
         true
     }
 
     fn request_comments(&mut self) {
-        if self.model.playing_right != PlayingRightView::Comments || self.comments_requested
-            || self.model.tab != MainTab::Playing || self.model.playback_error.is_some() {
+        if self.model.playing_right != PlayingRightView::Comments
+            || self.comments_requested
+            || self.model.tab != MainTab::Playing
+            || self.model.playback_error.is_some()
+        {
             return;
         }
-        let Some(track) = self.model.queue.get(self.model.queue_index) else { return };
+        let Some(track) = self.model.queue.get(self.model.queue_index) else {
+            return;
+        };
+        if track.local.is_some() {
+            return;
+        }
         self.comments_requested = true;
         self.model.fetching_comments = true;
         let serial = self.content_serial;
@@ -515,7 +677,7 @@ impl CloudWaveApp {
         });
     }
 
-    fn advance_track(&mut self, delta: i32, now: f64) {
+    fn advance_track(&mut self, delta: i32, _now: f64) {
         if self.model.queue.is_empty() {
             return;
         }
@@ -535,13 +697,7 @@ impl CloudWaveApp {
         let next_idx = match self.model.play_mode {
             PlayMode::SingleLoop if delta == 0 => self.model.queue_index,
             PlayMode::Shuffle if len > 1 => {
-                let mut rnd = [0u8; 4];
-                let _ = getrandom::fill(&mut rnd);
-                let mut cand = (u32::from_le_bytes(rnd) as usize) % len;
-                if cand == self.model.queue_index {
-                    cand = (cand + 1) % len;
-                }
-                cand
+                self.shuffle.step(self.model.queue_index, len, delta < 0)
             }
             PlayMode::Order => {
                 let target = self.model.queue_index as i64 + delta as i64;
@@ -557,7 +713,7 @@ impl CloudWaveApp {
                 (self.model.queue_index as i64 + step as i64).rem_euclid(len as i64) as usize
             }
         };
-        self.start_playing_index(next_idx, now);
+        self.start_at(next_idx, 0);
     }
 
     fn media_state(&self) -> MediaState {
@@ -566,6 +722,39 @@ impl CloudWaveApp {
             PlaybackStatus::Paused | PlaybackStatus::Loading => MediaState::Paused,
             PlaybackStatus::Stopped => MediaState::Stopped,
         }
+    }
+
+    fn media_command(&mut self, cmd: MediaCommand, now: f64) {
+        self.device.log_command(&cmd);
+        match cmd {
+            MediaCommand::Play => {
+                if self.audio.status == PlaybackStatus::Paused {
+                    self.audio.resume();
+                } else if self.audio.status == PlaybackStatus::Stopped
+                    && !self.model.queue.is_empty()
+                {
+                    self.start_at(self.model.queue_index, self.model.resume_ms);
+                }
+            }
+            MediaCommand::Pause => self.pause_playback(),
+            MediaCommand::Next => self.advance_track(1, now),
+            MediaCommand::Previous => self.advance_track(-1, now),
+            MediaCommand::Seek(secs) => {
+                self.cancel_transition();
+                self.audio.seek(self.model.transport.constrain(secs));
+            }
+            MediaCommand::SkipTo(index) => {
+                let absolute = self.media_offset.saturating_add(index);
+                if index < 200 && absolute < self.model.queue.len() {
+                    self.start_playing_index(absolute, now);
+                }
+            }
+            MediaCommand::Stop => {
+                self.remember_position();
+                self.stop_playback();
+            }
+        }
+        self.sync_media_session(true);
     }
 
     fn sync_media_session(&mut self, force_all: bool) {
@@ -591,7 +780,11 @@ impl CloudWaveApp {
         }
         let Some(track) = self.model.queue.get(self.model.queue_index) else {
             if force_all {
-                self.media.set_state(MediaState::Stopped, None);
+                self.media.end();
+                self.last_media_track_id = None;
+                self.last_media_art = None;
+                self.last_media_queue_len = 0;
+                self.media_offset = 0;
             }
             return;
         };
@@ -638,7 +831,7 @@ impl CloudWaveApp {
 
         self.media.set_current(Some(self.model.queue_index - offset));
         self.media
-            .set_state(self.media_state(), Some(self.audio.position()));
+            .set_state(self.media_state(), Some(self.position()));
         self.last_media_sync = Instant::now();
     }
 
@@ -714,9 +907,11 @@ impl CloudWaveApp {
         if q.is_empty() {
             return;
         }
-        self.model.search_history.retain(|h| h != &q);
-        self.model.search_history.insert(0, q.clone());
-        self.model.search_history.truncate(24);
+        if !self.model.private {
+            self.model.search_history.retain(|h| h != &q);
+            self.model.search_history.insert(0, q.clone());
+            self.model.search_history.truncate(24);
+        }
         self.state_dirty = true;
         self.fetch_search_page(0);
     }
@@ -747,6 +942,36 @@ impl CloudWaveApp {
     fn process_worker_msg(&mut self, msg: WorkerMsg, now: f64) -> bool {
         let eng = self.english();
         match msg {
+            WorkerMsg::Batched(generation, id, correction) => {
+                self.accept_batch(generation, id, correction)
+            }
+            WorkerMsg::Prefetch(generation, index, info) => {
+                self.prefetch(generation, index, info);
+                false
+            }
+            WorkerMsg::Network(name) => {
+                let changed = self.model.network != name;
+                self.model.network = name;
+                if changed && self.network.retry.is_some() {
+                    self.network.retry = Some(Instant::now());
+                }
+                changed
+            }
+            WorkerMsg::Match(serial, generation, reply) => {
+                self.receive_match(serial, generation, reply)
+            }
+            WorkerMsg::Scanned(serial, result) => self.accept_scan(serial, result),
+            WorkerMsg::FileAssets(serial, lines, art) => {
+                if serial != self.content_serial || self.current_file().is_none() {
+                    return false;
+                }
+                self.model.fetching_lyrics = false;
+                self.model.results.original_lines = lines;
+                self.model.results.original_cover = art;
+                self.load_matches(false);
+                self.sync_media_session(false);
+                true
+            }
             WorkerMsg::DiscoverLoaded {
                 personalized,
                 toplists,
@@ -870,27 +1095,49 @@ impl CloudWaveApp {
                             (_, true, false) => " · 试听",
                             _ => "",
                         };
-                        let badge = format!("{}{rate}{label}", info.format);
-                        let generation = self.audio_cache.invalidate_pending();
-                        let callback: Option<Box<dyn FnOnce(PathBuf) + Send>> = if info.offline && !local && !info.is_trial {
-                            let cache = Arc::clone(&self.audio_cache);
-                            let saved = info.clone();
-                            let copy = track.clone();
-                            Some(Box::new(move |path| cache.record_cached(copy, &saved, &path, generation)))
-                        } else { None };
-                        let decoder = DecoderHandle::spawn(info.url, cache_path, info.format, track.duration_secs(), callback);
+                        let fallback = if self.network.lowered {
+                            if eng {
+                                " · weak link"
+                            } else {
+                                " · 弱网暂降"
+                            }
+                        } else if actual != quality {
+                            if eng {
+                                " · unavailable"
+                            } else {
+                                " · 首选音质不可用"
+                            }
+                        } else {
+                            ""
+                        };
+                        let badge = format!("{}{rate}{label}{fallback}", info.format);
+                        self.audio_cache.invalidate_pending();
+                        let callback = self.audio_cache.callback(&track, &info);
+                        let decoder = DecoderHandle::spawn(
+                            info.url,
+                            cache_path,
+                            info.format,
+                            track.duration_secs(),
+                            callback,
+                        );
                         if switching {
-                            self.pending_quality = Some(PendingQuality { decoder, quality, badge, since: Instant::now() });
+                            self.pending_quality = Some(PendingQuality {
+                                decoder,
+                                quality,
+                                badge,
+                                since: Instant::now(),
+                            });
                             self.quality_request = Some(quality);
                             return true;
                         }
                         self.model.stream_badge = badge;
                         self.audio.activate(decoder, paused);
+                        self.set_effects();
                         {
-                            self.model.recent_tracks.retain(|item| item.id != track.id);
-                            self.model.recent_tracks.insert(0, track.clone());
-                            self.model.recent_tracks.truncate(100);
-                            self.state_dirty = true;
+                            if self.model.resume_ms > 0 && !info.is_trial {
+                                self.audio.seek(self.model.resume_ms as f64 / 1000.);
+                            }
+                            self.record_play(&track);
                             let client = self.ncm.clone();
                             let sender = self.worker_tx.clone();
                             let serial = self.content_serial;
@@ -902,19 +1149,17 @@ impl CloudWaveApp {
                         self.sync_media_session(true);
                     }
                     Err(_) if switching => {
-                        self.show_toast(if eng { "Switch failed. Kept original audio." } else { "换源失败，已保留原音源" }, now);
+                        self.show_toast(
+                            if eng {
+                                "Switch failed. Kept original audio."
+                            } else {
+                                "换源失败，已保留原音源"
+                            },
+                            now,
+                        );
                     }
-                    Err(_) => {
-                        self.stop_playback();
-                        self.model.fetching_lyrics = false;
-                        let cached = self.model.offline_tracks.iter().any(|item| item.id == track.id);
-                        self.model.playback_error = Some(match (cached, eng) {
-                            (true, true) => "Connect to verify or refresh this cached track.",
-                            (true, false) => "缓存需联网确认权限或重新下载",
-                            (false, true) => "Can't play. Check network and account access.",
-                            (false, false) => "暂时无法播放，请检查网络与账号权限",
-                        }.into());
-                        self.sync_media_session(true);
+                    Err(error) => {
+                        self.fail_stream(&error, !paused);
                     }
                 }
                 true
@@ -1045,6 +1290,14 @@ impl CloudWaveApp {
 impl App for CloudWaveApp {
     type Msg = Msg;
 
+    fn zoom(&self) -> f32 {
+        if self.model.settings.large_ui {
+            1.12
+        } else {
+            1.
+        }
+    }
+
     fn title(&self) -> String {
         if self.english() {
             "CloudWave".into()
@@ -1087,14 +1340,61 @@ impl App for CloudWaveApp {
 
         let is_hidden = unsafe { rayui::ffi::IsWindowHidden() };
         let foreground = !is_hidden && unsafe { rayui::ffi::IsWindowFocused() };
+        if self
+            .device
+            .poll(&mut self.model.device_output, is_hidden, foreground)
+        {
+            self.pause_playback();
+            self.sync_media_session(true);
+            self.show_toast(
+                if self.english() {
+                    "USB audio disconnected · paused"
+                } else {
+                    "USB 音频已断开，播放已暂停"
+                },
+                cx.now,
+            );
+        }
         let select_pressed = self.local_controls.poll_select(cx.now, foreground);
         let mut redraw = self.was_hidden && !is_hidden;
+        if self.local_controls.enabled
+            && self.local_controls.line_step != 0
+            && matches!(self.model.subpages.last(), Some(SubPage::Lyrics))
+            && self.model.overlay.is_none()
+        {
+            self.edit_metadata(matching::Edit::Line(self.local_controls.line_step));
+            redraw = true;
+        }
         self.was_hidden = is_hidden;
+        if self.card_poll.elapsed() >= Duration::from_millis(500) {
+            redraw |= self.poll_card();
+        }
 
         // 1. Pump audio engine every tick (background-safe!)
         redraw |= self.poll_quality(cx.now);
         let before = self.audio.status;
-        self.audio.tick(!is_hidden && !self.model.settings.large_lyrics);
+        let checkpoint = self.position();
+        let power = self.model.settings.power;
+        let battery = if power == 2 {
+            rayui::platform::status::Status::read(0).battery
+        } else {
+            None
+        };
+        self.model.saving_power = device::saving_power(power, battery);
+        self.audio.tick(
+            !is_hidden
+                && self.model.tab == MainTab::Playing
+                && !self.model.settings.large_lyrics
+                && self.model.settings.stage != 3
+                && (!self.model.saving_power || cx.now - self.last_visual_frame >= 0.25),
+        );
+        self.track_usage(cx.now);
+        if let Some(spec) = self.audio.source_spec() {
+            redraw |= self.model.source_spec != Some(spec);
+            self.model.source_spec = Some(spec);
+        }
+        redraw |= self.poll_network();
+        redraw |= self.poll_transition();
         if self.audio.status != before {
             self.sync_media_session(false);
             redraw = true;
@@ -1107,20 +1407,48 @@ impl App for CloudWaveApp {
         if !is_hidden {
             self.request_comments();
         }
-        if self.audio.last_error.take().is_some() {
-            self.model.playback_error = Some(if self.english() {
-                "Audio failed. Check connection and retry."
+        if let Some(error) = self.audio.last_error.take() {
+            self.model.resume_ms = (checkpoint * 1000.) as u64;
+            if self.current_file().is_none() {
+                self.fail_stream(&error, before != PlaybackStatus::Paused);
             } else {
-                "音频读取失败，请检查网络后重试"
-            }.into());
-            self.sync_media_session(true);
+                self.cancel_transition();
+                let issue = if error.contains("Codec") {
+                    local::Issue::Unsupported
+                } else if error.contains("Permission denied") {
+                    local::Issue::Denied
+                } else if error.contains("No such file") {
+                    local::Issue::Missing
+                } else {
+                    local::Issue::Damaged
+                };
+                self.model.playback_error = Some(issue.message(self.english()).into());
+                self.sync_media_session(true);
+            }
             redraw = true;
         }
         if self.audio.track_finished {
+            self.model.resume_ms = 0;
+            if !self.model.private {
+                if let Some(track) = self.model.queue.get(self.model.queue_index) {
+                    self.model.library.positions.remove(&track.id);
+                }
+            }
             self.audio.track_finished = false;
-            match self.model.play_mode {
-                PlayMode::SingleLoop => self.advance_track(0, cx.now),
-                _ => self.advance_track(1, cx.now),
+            if self
+                .model
+                .transport
+                .stops(&self.model.queue, self.model.queue_index)
+            {
+                self.model.transport.stop = 0;
+                self.stop_playback();
+                self.audio.volume(1.);
+                self.sync_media_session(true);
+            } else {
+                match self.model.play_mode {
+                    PlayMode::SingleLoop => self.advance_track(0, cx.now),
+                    _ => self.advance_track(1, cx.now),
+                }
             }
             redraw = true;
         }
@@ -1131,6 +1459,7 @@ impl App for CloudWaveApp {
                 self.model.sleep_until = None;
                 self.model.sleep_minutes_selected = None;
                 self.pause_playback();
+                self.audio.volume(1.);
                 self.sync_media_session(true);
                 self.show_toast(
                     if self.english() {
@@ -1147,29 +1476,7 @@ impl App for CloudWaveApp {
         // 3. Poll Gizlet OS media session commands when background audio is enabled
         if self.model.settings.background_audio {
             while let Some(cmd) = self.media.poll() {
-                match cmd {
-                    MediaCommand::Play => {
-                        if self.audio.status == PlaybackStatus::Paused {
-                            self.audio.resume();
-                        } else if self.audio.status == PlaybackStatus::Stopped
-                            && !self.model.queue.is_empty()
-                        {
-                            self.start_playing_index(self.model.queue_index, cx.now);
-                        }
-                    }
-                    MediaCommand::Pause => self.pause_playback(),
-                    MediaCommand::Next => self.advance_track(1, cx.now),
-                    MediaCommand::Previous => self.advance_track(-1, cx.now),
-                    MediaCommand::Seek(secs) => self.audio.seek(secs),
-                    MediaCommand::SkipTo(idx) => {
-                        let idx = self.media_offset.saturating_add(idx);
-                        if idx < self.model.queue.len() {
-                            self.start_playing_index(idx, cx.now);
-                        }
-                    }
-                    MediaCommand::Stop => self.stop_playback(),
-                }
-                self.sync_media_session(true);
+                self.media_command(cmd, cx.now);
                 redraw = true;
             }
 
@@ -1224,7 +1531,10 @@ impl App for CloudWaveApp {
 
         // 7. Refresh cover path & palette for current track
         if let Some(track) = self.model.queue.get(self.model.queue_index) {
-            if self.active_cover_path.is_none() && !track.cover_url.is_empty() {
+            if track.local.is_none()
+                && self.active_cover_path.is_none()
+                && !track.cover_url.is_empty()
+            {
                 if let Some((path, color)) = self.covers.get_or_fetch(&track.cover_url) {
                     self.active_cover_path = Some(path);
                     self.active_cover_accent = Some(color);
@@ -1235,12 +1545,33 @@ impl App for CloudWaveApp {
         }
 
         // 8. Periodic autosave
-        if self.state_dirty && self.last_state_save.elapsed() >= Duration::from_secs(12) {
-            self.save_state_now();
+        if self.last_state_save.elapsed() >= Duration::from_secs(12) {
+            if self.state_dirty {
+                self.save_state_now();
+            } else if self.audio.status == PlaybackStatus::Playing && !self.model.private {
+                self.remember_position();
+                if let Some(song) = self.model.queue.get(self.model.queue_index) {
+                    self.store.checkpoint(
+                        song.id,
+                        self.model.queue_index,
+                        self.model.resume_ms,
+                        &self.model.library.week,
+                    );
+                }
+                self.last_state_save = Instant::now();
+            }
         }
 
         if is_hidden {
             return false;
+        }
+        if (matches!(self.model.tab, MainTab::Search | MainTab::Library)
+            || !self.model.subpages.is_empty())
+            && cx.now - self.last_frame_pos_redraw
+                >= if self.model.saving_power { 0.25 } else { 0.08 }
+        {
+            self.last_frame_pos_redraw = cx.now;
+            redraw = true;
         }
 
         // 9. SELECT button shortcut -> jump directly to Now Playing stage
@@ -1260,8 +1591,16 @@ impl App for CloudWaveApp {
         if self.audio.status == PlaybackStatus::Playing
             || self.audio.status == PlaybackStatus::Loading
         {
-            if self.model.tab == MainTab::Playing && self.model.subpages.is_empty() {
-                let interval = if self.model.settings.large_lyrics { 0.1 } else { 1.0 / 30.0 };
+            if (self.model.tab == MainTab::Playing && self.model.subpages.is_empty())
+                || matches!(self.model.subpages.last(), Some(SubPage::Lyrics))
+            {
+                let interval = if self.model.saving_power {
+                    0.25
+                } else if self.model.settings.large_lyrics || self.model.settings.stage == 3 {
+                    0.1
+                } else {
+                    1.0 / 30.0
+                };
                 if cx.now - self.last_visual_frame >= interval {
                     self.last_visual_frame = cx.now;
                     redraw = true;
@@ -1289,7 +1628,7 @@ impl App for CloudWaveApp {
             &self.covers,
             self.dict.as_ref(),
             self.audio.status,
-            self.audio.position(),
+            self.position(),
             self.audio.duration(),
             &self.audio.spectrum,
             accent,
@@ -1302,9 +1641,244 @@ impl App for CloudWaveApp {
             return;
         }
         let eng = self.english();
+        if matches!(
+            msg,
+            Msg::UndoRemove
+                | Msg::RemoveFromQueue(_)
+                | Msg::List(_)
+                | Msg::CyclePlayMode
+                | Msg::SeekRatio(_)
+                | Msg::ConfirmClean
+                | Msg::ConfirmClear
+        ) {
+            self.cancel_transition();
+        }
         match msg {
+            Msg::Data(action) => {
+                self.model.overlay = None;
+                self.data_action(action);
+            }
+            Msg::ClearHistory => self.model.overlay = Some(Overlay::History),
+            Msg::OpenSound => {
+                self.close_overlay();
+                self.model.subpages.push(SubPage::Sound);
+            }
+            Msg::Sound(change) => self.sound_action(change),
+            Msg::CacheSort => {
+                self.model.by_size = !self.model.by_size;
+                self.refresh_cache();
+            }
+            Msg::OnlyAvailable => {
+                self.model.only_available = !self.model.only_available;
+                self.refresh_cache();
+            }
+            Msg::NetworkQuality => {
+                if let Some(name) = self.model.network.clone() {
+                    let current = self.model.preferred_quality();
+                    let next = AudioQuality::ALL
+                        .iter()
+                        .position(|value| *value == current)
+                        .unwrap_or(0)
+                        + 1;
+                    self.model
+                        .settings
+                        .wifi
+                        .insert(name, AudioQuality::ALL[next % 4]);
+                    self.state_dirty = true;
+                }
+            }
+            Msg::Clean(id, art) => {
+                let size = if art {
+                    let Some(url) = self.audio_cache.exclusive_cover(id) else {
+                        self.show_toast(
+                            if eng {
+                                "No separate cover to clear"
+                            } else {
+                                "没有独立封面，共享封面会保留"
+                            },
+                            cx.now,
+                        );
+                        return;
+                    };
+                    cache::cover_file_path(&self.store.cache_dir.join("covers"), &url)
+                        .metadata()
+                        .map_or(0, |info| info.len())
+                } else {
+                    self.model.cache_summary.get(&id).map_or(0, |pair| pair.0)
+                };
+                if size == 0 {
+                    self.show_toast(
+                        if eng {
+                            "No cached files"
+                        } else {
+                            "没有可清理的缓存"
+                        },
+                        cx.now,
+                    );
+                    return;
+                }
+                self.model.overlay = Some(Overlay::Clean(id, art, size));
+            }
+            Msg::ConfirmClean => {
+                if let Some(Overlay::Clean(id, art, _)) = self.model.overlay.take() {
+                    if art {
+                        if let Some(url) = self.audio_cache.exclusive_cover(id) {
+                            self.covers.remove(&url);
+                        }
+                    } else {
+                        self.audio_cache.remove(id);
+                    }
+                    self.refresh_cache();
+                }
+            }
+            Msg::RetryLow => self.retry_stream(AudioQuality::Standard),
+            Msg::List(cmd) => self.list_action(cmd),
+            Msg::Metadata => {
+                self.close_overlay();
+                self.model.subpages.push(SubPage::Metadata);
+            }
+            Msg::Edit(edit) => self.edit_metadata(edit),
+            Msg::FolderPermission(folder) => self.folder_permission(folder),
+            Msg::PauseMatching => self.pause_matching(),
+            Msg::Browse(group) => {
+                let groups = group.groups(&self.model.catalog.tracks, &self.model.library);
+                self.model.page = 0;
+                self.model.subpages.push(SubPage::Groups(group, groups));
+            }
+            Msg::Filter(filter) => {
+                self.model.album_page = matches!(filter, Filter::Album(_));
+                let tracks = filter.select(
+                    &self.model.catalog.tracks,
+                    &self.model.library,
+                    self.dict.as_ref(),
+                );
+                self.model.page = 0;
+                self.model
+                    .subpages
+                    .push(SubPage::Collection(filter.title(eng), tracks));
+            }
+            Msg::LocalSearch => {
+                self.model.search_editor = Some(SearchEditor::new(String::new(), false));
+                self.model.overlay = Some(Overlay::SearchKeyboard);
+            }
+            Msg::Hide(id) => {
+                if !self.model.library.hidden.remove(&id) {
+                    self.model.library.hidden.insert(id);
+                }
+                self.state_dirty = true;
+            }
+            Msg::QueuePage(delta) => {
+                self.model.queue_page = browse::turn(
+                    self.model.queue_page,
+                    delta,
+                    self.model.queue.len(),
+                    self.model.queue_index,
+                )
+            }
+            Msg::Page(delta) => {
+                let (len, current) = match self.model.subpages.last() {
+                    Some(SubPage::Groups(_, items)) => (items.len(), 0),
+                    Some(SubPage::Collection(_, tracks)) => {
+                        let id = self
+                            .model
+                            .queue
+                            .get(self.model.queue_index)
+                            .map(|track| track.id);
+                        (
+                            tracks.len(),
+                            tracks
+                                .iter()
+                                .position(|track| Some(track.id) == id)
+                                .unwrap_or(0),
+                        )
+                    }
+                    _ => return,
+                };
+                self.model.page = browse::turn(self.model.page, delta, len, current);
+            }
+            Msg::OpenLocal => self.model.subpages.push(SubPage::Local),
+            Msg::OpenFolders => self.model.subpages.push(SubPage::Folders),
+            Msg::OpenFavorites => {
+                self.model.album_page = false;
+                self.model.page = 0;
+                self.model.subpages.push(SubPage::Collection(
+                    if eng {
+                        "On-device favorites"
+                    } else {
+                        "本机收藏"
+                    }
+                    .into(),
+                    self.model.library.favorites.clone(),
+                ));
+            }
+            Msg::OpenFolder(folder) => {
+                if self.model.scanning || self.model.card.is_none() || self.model.scan_error {
+                    return;
+                }
+                self.model.album_page = false;
+                self.model.page = 0;
+                let tracks = self
+                    .model
+                    .catalog
+                    .tracks
+                    .iter()
+                    .filter(|track| {
+                        let file = track.local.as_ref().unwrap();
+                        file.path.starts_with(&folder)
+                            && !self.model.library.hidden.contains(&track.id)
+                    })
+                    .cloned()
+                    .collect();
+                let title = if folder.as_os_str().is_empty() {
+                    "TF2".into()
+                } else {
+                    folder.display().to_string()
+                };
+                self.model.subpages.push(SubPage::Collection(title, tracks));
+            }
+            Msg::ToggleFolder(folder) => {
+                let prefs = &mut self.model.library;
+                if local::included(&folder, prefs) {
+                    prefs.folders.remove(&folder);
+                    prefs.excluded.insert(folder.clone());
+                    if let Some(card) = &self.model.card {
+                        prefs.matches.folders.retain(|(volume, path)| {
+                            volume != &card.volume || !path.starts_with(&folder)
+                        });
+                    }
+                    self.model.results.request = Default::default();
+                    self.model.results.pending = false;
+                    self.model.results.generation = self.model.results.generation.wrapping_add(1);
+                } else {
+                    prefs.excluded.remove(&folder);
+                    prefs.folders.insert(folder);
+                }
+                self.rescan();
+                self.state_dirty = true;
+            }
+            Msg::Rescan => self.rescan(),
+            Msg::Continue => {
+                self.show_player();
+                if self.audio.status == PlaybackStatus::Stopped {
+                    self.start_at(self.model.queue_index, self.model.resume_ms);
+                } else if self.audio.status == PlaybackStatus::Paused {
+                    self.audio.resume();
+                }
+            }
+            Msg::CycleStart => {
+                self.model.settings.start = self.model.settings.start.next();
+                self.state_dirty = true;
+            }
             Msg::SelectTab(idx) => {
                 self.model.tab = MainTab::from_index(idx);
+                if matches!(self.model.tab, MainTab::Discover | MainTab::Search)
+                    && !self.discover_started
+                {
+                    self.spawn_discover_fetch();
+                    if self.ncm.is_logged_in() {
+                        self.spawn_profile_fetch();
+                    }
+                }
                 if matches!(self.model.tab, MainTab::Library | MainTab::Settings) {
                     self.refresh_cache();
                 }
@@ -1327,15 +1901,27 @@ impl App for CloudWaveApp {
                 if let Some(SubPage::Playlist(detail)) = self.model.subpages.last() {
                     let id = detail.summary.id;
                     let ids: Vec<_> = detail.remaining.iter().take(100).copied().collect();
-                    self.model.loading_msg = Some(if eng { "Loading tracks…" } else { "正在加载更多歌曲…" }.into());
+                    self.model.loading_msg = Some(
+                        if eng {
+                            "Loading tracks…"
+                        } else {
+                            "正在加载更多歌曲…"
+                        }
+                        .into(),
+                    );
                     let client = self.ncm.clone();
                     let sender = self.worker_tx.clone();
                     thread::spawn(move || {
-                        let _ = sender.send(WorkerMsg::MoreTracks(id, ids.len(), client.song_details(&ids)));
+                        let _ = sender.send(WorkerMsg::MoreTracks(
+                            id,
+                            ids.len(),
+                            client.song_details(&ids),
+                        ));
                     });
                 }
             }
             Msg::PopSubPage => {
+                self.model.page = 0;
                 self.model.subpages.pop();
             }
             Msg::CarouselSelect(idx) => {
@@ -1424,7 +2010,7 @@ impl App for CloudWaveApp {
                     thread::spawn(move || {
                         let res = ncm
                             .recent_songs(80)
-                            .or_else(|_| Ok(fallback))
+                            .or(Ok(fallback))
                             .map(SubPage::RecentPlays);
                         let _ = tx.send(WorkerMsg::SubPageLoaded(res));
                     });
@@ -1447,40 +2033,74 @@ impl App for CloudWaveApp {
                 self.close_overlay();
                 self.spawn_discover_fetch();
                 self.show_toast(
-                    if eng { "Refreshing recommendations..." } else { "正在刷新推荐歌单..." },
+                    if eng {
+                        "Refreshing recommendations..."
+                    } else {
+                        "正在刷新推荐歌单..."
+                    },
                     cx.now,
                 );
             }
             Msg::PlayRecent(id) => {
-                if let Some(index) = self.model.recent_tracks.iter().position(|track| track.id == id) {
+                if let Some(index) = self
+                    .model
+                    .recent_tracks
+                    .iter()
+                    .position(|track| track.id == id)
+                {
+                    self.remember_position();
+                    let resume = self.model.library.positions.get(&id).copied().unwrap_or(0);
+                    self.model.transport.album = false;
+                    self.shuffle = Default::default();
                     self.model.queue = self.model.recent_tracks.clone();
                     self.model.removed = None;
                     self.model.is_fm_mode = false;
                     self.show_player();
-                    self.start_playing_index(index, cx.now);
+                    self.start_at(index, resume);
                 }
             }
             Msg::PlayTrackAt(index) => {
-                let source = match self.model.subpages.last() {
-                    Some(SubPage::OfflineCache) => self.model.offline_tracks.as_slice(),
-                    Some(page) => page.tracks().unwrap_or_default(),
-                    None => self.model.search_results.songs.as_slice(),
-                };
+                self.model.transport.album =
+                    matches!(self.model.subpages.last(), Some(SubPage::Album(..)))
+                        || (matches!(self.model.subpages.last(), Some(SubPage::Collection(..)))
+                            && self.model.album_page);
+                self.remember_position();
+                let source = self.model.source_tracks();
                 if index >= source.len() {
                     return;
                 }
+                let resume = if self
+                    .model
+                    .queue
+                    .get(self.model.queue_index)
+                    .is_some_and(|song| song.id == source[index].id)
+                    && self.audio.status == PlaybackStatus::Stopped
+                {
+                    self.model.resume_ms
+                } else {
+                    source[index]
+                        .local
+                        .as_ref()
+                        .and_then(|_| self.model.library.positions.get(&source[index].id))
+                        .copied()
+                        .unwrap_or(0)
+                };
                 self.model.queue = source.to_vec();
                 self.model.removed = None;
                 self.model.is_fm_mode = false;
                 self.show_player();
-                self.start_playing_index(index, cx.now);
+                self.shuffle = Default::default();
+                self.start_at(index, resume);
             }
             Msg::UndoRemove => {
+                self.shuffle = Default::default();
                 if let Some((index, track)) = self.model.removed.take() {
                     if !self.model.queue.is_empty() && index <= self.model.queue_index {
                         self.model.queue_index += 1;
                     }
-                    self.model.queue.insert(index.min(self.model.queue.len()), track);
+                    self.model
+                        .queue
+                        .insert(index.min(self.model.queue.len()), track);
                     self.state_dirty = true;
                     self.sync_media_session(true);
                 }
@@ -1489,6 +2109,7 @@ impl App for CloudWaveApp {
                 self.start_playing_index(idx, cx.now);
             }
             Msg::RemoveFromQueue(idx) => {
+                self.shuffle = Default::default();
                 if idx < self.model.queue.len() {
                     let removed = self.model.queue.remove(idx);
                     self.model.removed = Some((idx, removed));
@@ -1511,7 +2132,7 @@ impl App for CloudWaveApp {
                     PlaybackStatus::Playing | PlaybackStatus::Loading => self.pause_playback(),
                     PlaybackStatus::Paused => self.audio.resume(),
                     PlaybackStatus::Stopped if !self.model.queue.is_empty() => {
-                        self.start_playing_index(self.model.queue_index, cx.now);
+                        self.start_at(self.model.queue_index, self.model.resume_ms);
                     }
                     _ => {}
                 }
@@ -1532,12 +2153,20 @@ impl App for CloudWaveApp {
                     }
                 };
                 if dur > 0.5 {
-                    self.audio.seek((r.clamp(0.0, 1.0) as f64) * dur);
+                    self.audio.seek(
+                        self.model
+                            .transport
+                            .constrain((r.clamp(0.0, 1.0) as f64) * dur),
+                    );
                     self.sync_media_session(false);
                 }
             }
             Msg::CyclePlayMode => {
+                self.shuffle = Default::default();
                 self.model.play_mode = self.model.play_mode.next();
+                if self.model.play_mode == PlayMode::Shuffle && self.model.transport.stop == 2 {
+                    self.model.transport.stop = 0;
+                }
                 self.state_dirty = true;
                 self.show_toast(self.model.play_mode.label(eng), cx.now);
             }
@@ -1547,6 +2176,36 @@ impl App for CloudWaveApp {
                 }
             }
             Msg::ToggleLikeTrack(track_id) => {
+                if track_id & (1 << 63) != 0 {
+                    let tracks = self
+                        .model
+                        .subpages
+                        .last()
+                        .and_then(SubPage::tracks)
+                        .unwrap_or_default();
+                    if let Some(track) = tracks
+                        .iter()
+                        .chain(&self.model.queue)
+                        .find(|track| track.id == track_id && track.local.is_some())
+                    {
+                        let favorites = &mut self.model.library.favorites;
+                        if let Some(index) = favorites.iter().position(|item| item.id == track_id) {
+                            favorites.remove(index);
+                        } else {
+                            favorites.push(track.clone());
+                        }
+                        self.state_dirty = true;
+                        self.show_toast(
+                            if eng {
+                                "Updated device favorites"
+                            } else {
+                                "已更新本机收藏"
+                            },
+                            cx.now,
+                        );
+                    }
+                    return;
+                }
                 let now_liked = !self.model.liked_ids.contains(&track_id);
                 if now_liked {
                     self.model.liked_ids.insert(track_id);
@@ -1605,8 +2264,15 @@ impl App for CloudWaveApp {
                 }
                 if let Some(q) = submit {
                     self.close_overlay();
-                    self.run_search(q);
+                    if self.naming.is_some() {
+                        self.list_action(lists::Command::Save(q));
+                    } else if matches!(self.model.subpages.last(), Some(SubPage::Local)) {
+                        self.update(Msg::Filter(Filter::Query(q.trim().to_lowercase())), cx);
+                    } else {
+                        self.run_search(q);
+                    }
                 } else if cancel {
+                    self.naming = None;
                     self.close_overlay();
                 }
             }
@@ -1656,24 +2322,44 @@ impl App for CloudWaveApp {
                 self.model.overlay = Some(Overlay::PlayerMenu);
             }
             Msg::OpenQualityPicker => {
+                if self.model.tab == MainTab::Playing && self.current_file().is_some() {
+                    self.close_overlay();
+                    self.show_toast(
+                        if eng {
+                            "TF2 · original file"
+                        } else {
+                            "TF2 使用本地原文件"
+                        },
+                        cx.now,
+                    );
+                    return;
+                }
                 self.model.overlay = Some(Overlay::QualityPicker);
             }
             Msg::SetQuality(quality) => {
                 self.model.overlay = None;
-                if self.model.settings.quality == quality {
+                let in_player = self.model.tab == MainTab::Playing && self.current_file().is_none();
+                let preferred = if in_player {
+                    self.model.preferred_quality()
+                } else {
+                    self.model.settings.quality
+                };
+                if preferred == quality && !self.network.lowered {
                     if self.quality_request.take().is_some() {
                         self.serial = self.serial.wrapping_add(1);
                         self.pending_quality = None;
                     }
                     return;
                 }
-                if self.model.tab == MainTab::Playing && !self.model.queue.is_empty()
+                if in_player
+                    && !self.model.queue.is_empty()
                     && self.audio.status != PlaybackStatus::Stopped
                 {
+                    self.network.lowered = false;
                     if self.audio.has_decoder() {
                         self.request_stream(quality, true);
                     } else {
-                        self.model.settings.quality = quality;
+                        self.model.retain_quality(quality);
                         self.request_stream(quality, false);
                     }
                 } else {
@@ -1694,7 +2380,17 @@ impl App for CloudWaveApp {
             Msg::OpenSleepPicker => {
                 self.model.overlay = Some(Overlay::SleepPicker);
             }
+            Msg::StopAfter(mode) => {
+                self.cancel_transition();
+                self.model.transport.stop = mode;
+                self.model.sleep_minutes_selected = None;
+                self.model.sleep_until = None;
+                self.model.overlay = None;
+                self.audio.volume(1.);
+            }
             Msg::SetSleepMinutes(mins) => {
+                self.audio.volume(1.);
+                self.model.transport.stop = 0;
                 self.model.sleep_minutes_selected = mins;
                 self.model.sleep_until = mins.map(|m| Instant::now() + Duration::from_secs(m * 60));
                 self.model.overlay = None;
@@ -1713,6 +2409,8 @@ impl App for CloudWaveApp {
                 );
             }
             Msg::AdjustSleep(delta) => {
+                self.model.transport.stop = 0;
+                self.audio.volume(1.);
                 let options = [None, Some(15), Some(30), Some(60)];
                 let idx = options
                     .iter()

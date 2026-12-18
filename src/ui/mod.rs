@@ -1,5 +1,6 @@
 pub mod discover;
 pub mod library;
+mod local;
 pub mod playing;
 pub mod search;
 pub mod settings;
@@ -29,8 +30,18 @@ pub fn view(
     now: f64,
 ) -> Element<Msg> {
     let english = model.settings.lang.is_english();
+    if matches!(model.subpages.last(), Some(SubPage::Lyrics)) {
+        return crate::matching::fullscreen(model, pos_secs, english);
+    }
     let app_title = if let Some(sub) = model.subpages.last() {
         sub.title(english)
+    } else if model.private {
+        if english {
+            "CloudWave · Private"
+        } else {
+            "云音 · 私密会话"
+        }
+        .to_string()
     } else if english {
         "CloudWave".to_string()
     } else {
@@ -156,6 +167,9 @@ pub fn track_row(
     if track.is_cloud {
         tags.push(if english { "CLOUD" } else { "云盘" });
     }
+    if let Some(file) = track.local.as_deref() {
+        tags.push(if file.cue.is_some() { "CUE" } else { "TF2" });
+    }
     if is_liked {
         tags.push("♥");
     }
@@ -168,6 +182,62 @@ pub fn track_row(
     let mut row_el = list_row(format!("{prefix}{}", track.name))
         .detail(detail)
         .trailing(Trailing::Value(format_duration(track.duration_secs())));
+    if track
+        .name
+        .chars()
+        .map(|letter| if letter.is_ascii() { 1 } else { 2 })
+        .sum::<usize>()
+        > 24
+    {
+        let title = format!("{prefix}{}", track.name);
+        let subtitle = format!(
+            "{} · {} · {}",
+            track.artists,
+            track.album,
+            format_duration(track.duration_secs())
+        );
+        row_el = custom(move |painter, rect, state| {
+            let colors = painter.colors();
+            let mut clip = rect;
+            clip.x += 12.;
+            clip.w = (clip.w - 24.).max(1.);
+            if state.focused {
+                painter.rect(rect.x, rect.y, rect.w, rect.h, 12., colors.surface_variant);
+            }
+            painter.push_clip(clip);
+            let width = painter.measure(&title, 22., Weight::Bold);
+            let limit = (width - clip.w).max(0.);
+            let phase = (painter.time as f32 * 42.) % (limit * 2. + 120.);
+            let shift = if state.focused {
+                (phase.min(limit * 2. + 120. - phase) - 30.).clamp(0., limit)
+            } else {
+                0.
+            };
+            painter.text_mid(
+                &title,
+                clip.x - shift,
+                rect.y + rect.h * 0.32,
+                22.,
+                Weight::Bold,
+                if is_current || state.focused {
+                    colors.primary_bright
+                } else {
+                    colors.on_surface
+                },
+            );
+            painter.text_mid(
+                &subtitle,
+                clip.x,
+                rect.y + rect.h * 0.73,
+                18.,
+                Weight::Regular,
+                colors.on_surface_variant,
+            );
+            painter.pop_clip();
+        })
+        .fill_width()
+        .height(Size::Fixed(82.));
+    }
     if is_current {
         row_el = row_el.role(Role::Primary);
     }
@@ -180,19 +250,59 @@ fn view_subpage(
     covers: &Arc<CoverManager>,
     english: bool,
 ) -> Element<Msg> {
+    if matches!(sub, SubPage::Metadata) {
+        return crate::matching::view(model, english);
+    }
+    if matches!(sub, SubPage::Sound) {
+        return crate::transport::view(model, english);
+    }
+    if matches!(sub, SubPage::Data) {
+        return crate::personal::view(model, english);
+    }
+    if let SubPage::Lists(panel) = sub {
+        return crate::lists::view(model, panel, english);
+    }
+    if matches!(
+        sub,
+        SubPage::Local | SubPage::Folders | SubPage::Collection(..) | SubPage::Groups(..)
+    ) {
+        return local::view(model, sub, english);
+    }
     if let SubPage::OfflineCache = sub {
         let mut col = column::<Msg>([]).gap(8.0).fill();
         col = col.child(
             row([
-                button(if english { "Play All Cached" } else { "全部播放" })
-                    .icon(Icon::Bolt)
-                    .autofocus()
-                    .disabled(model.offline_tracks.is_empty())
-                    .on_press(Msg::PlayTrackAt(0)),
-                button(if english { "Clear Cache" } else { "清空缓存" })
-                    .button_style(ButtonStyle::Danger)
-                    .disabled(model.offline_tracks.is_empty())
-                    .on_press(Msg::ClearCache),
+                button(if english {
+                    "Play All Cached"
+                } else {
+                    "全部播放"
+                })
+                .icon(Icon::Bolt)
+                .autofocus()
+                .disabled(model.offline_tracks.is_empty())
+                .on_press(Msg::PlayTrackAt(0)),
+                button(match (model.by_size, english) {
+                    (true, true) => "Size",
+                    (true, false) => "按大小",
+                    (false, true) => "Recent",
+                    (false, false) => "按最近",
+                })
+                .on_press(Msg::CacheSort),
+                button(match (model.only_available, english) {
+                    (true, true) => "Valid",
+                    (true, false) => "有效",
+                    (false, true) => "All",
+                    (false, false) => "全部",
+                })
+                .on_press(Msg::OnlyAvailable),
+                button(if english {
+                    "Clear Cache"
+                } else {
+                    "清空缓存"
+                })
+                .button_style(ButtonStyle::Danger)
+                .disabled(model.offline_tracks.is_empty())
+                .on_press(Msg::ClearCache),
             ])
             .gap(10.0),
         );
@@ -209,12 +319,27 @@ fn view_subpage(
                     model.liked_ids.contains(&t.id),
                     english,
                 )
-                .trailing(Trailing::Value(match (model.available.contains(&t.id), english) {
-                    (true, true) => "Available offline",
-                    (true, false) => "可离线播放",
-                    (false, true) => "Online check needed",
-                    (false, false) => "需联网确认",
-                }.into()))
+                .trailing(Trailing::Value({
+                    let (bytes, expiry) =
+                        model.cache_summary.get(&t.id).copied().unwrap_or_default();
+                    let left = expiry.saturating_sub(crate::cache::now_secs());
+                    let status = if left > 0 {
+                        format!("{}h {}m", left / 3600, left % 3600 / 60)
+                    } else if english {
+                        "Verify online".into()
+                    } else {
+                        "需联网确认".into()
+                    };
+                    format!("{:.1} MB · {status}", bytes as f64 / 1048576.)
+                }))
+                .on_secondary(
+                    Msg::Clean(t.id, false),
+                    if english { "Audio" } else { "清音频" },
+                )
+                .on_tertiary(
+                    Msg::Clean(t.id, true),
+                    if english { "Cover" } else { "清封面" },
+                )
                 .key(("cache", t.id))
                 .on_press_hint(Msg::PlayTrackAt(i), if english { "Play" } else { "播放" })
             })
@@ -259,17 +384,61 @@ fn view_subpage(
     let subtitle = match sub {
         SubPage::Playlist(detail) if !detail.remaining.is_empty() => {
             let total = detail.tracks.len() + detail.remaining.len();
-            if english { format!("Loaded {} of {total}", tracks.len()) } else { format!("已加载 {} / {total} 首", tracks.len()) }
+            if english {
+                format!("Loaded {} of {total}", tracks.len())
+            } else {
+                format!("已加载 {} / {total} 首", tracks.len())
+            }
         }
-        SubPage::Playlist(d) if !d.description.is_empty() => d.description.lines().next().unwrap_or_default().to_owned(),
+        SubPage::Playlist(d) if !d.description.is_empty() => {
+            d.description.lines().next().unwrap_or_default().to_owned()
+        }
         SubPage::Album(a, _) => a.artist.clone(),
-        _ => if english {
-            format!("{} tracks", tracks.len())
-        } else {
-            format!("共 {} 首曲目", tracks.len())
-        },
+        _ => {
+            if english {
+                format!("{} tracks", tracks.len())
+            } else {
+                format!("共 {} 首曲目", tracks.len())
+            }
+        }
     };
 
+    let mut play_all = button(
+        if matches!(sub, SubPage::Playlist(detail) if !detail.remaining.is_empty()) {
+            if english {
+                "Play loaded"
+            } else {
+                "播放已加载"
+            }
+        } else if english {
+            "Play All"
+        } else {
+            "播放全部"
+        },
+    )
+    .icon(Icon::Bolt)
+    .autofocus()
+    .disabled(tracks.is_empty())
+    .on_press(Msg::PlayTrackAt(0));
+    if let Some(destination) = crate::lists::Destination::of(sub) {
+        let pinned = model
+            .library
+            .online_pins
+            .iter()
+            .any(|(item, _)| *item == destination);
+        play_all = play_all.on_secondary(
+            Msg::List(crate::lists::Command::PinOnline(
+                destination,
+                sub.title(english),
+            )),
+            match (pinned, english) {
+                (true, true) => "Unpin",
+                (true, false) => "取消固定",
+                (false, true) => "Pin",
+                (false, false) => "固定",
+            },
+        );
+    }
     let header = card(
         row([
             cover_box,
@@ -280,13 +449,7 @@ fn view_subpage(
                     .role(Role::OnSurfaceVariant)
                     .fill_width(),
                 row([
-                    button(if matches!(sub, SubPage::Playlist(detail) if !detail.remaining.is_empty()) {
-                        if english { "Play loaded" } else { "播放已加载" }
-                    } else if english { "Play All" } else { "播放全部" })
-                        .icon(Icon::Bolt)
-                        .autofocus()
-                        .disabled(tracks.is_empty())
-                        .on_press(Msg::PlayTrackAt(0)),
+                    play_all,
                     button(if english { "Back" } else { "返回" })
                         .button_style(ButtonStyle::Tonal)
                         .on_press(Msg::PopSubPage),
@@ -304,6 +467,16 @@ fn view_subpage(
 
     let cur_id = model.queue.get(model.queue_index).map(|t| t.id);
     let mut rows = Vec::with_capacity(tracks.len());
+    if matches!(sub, SubPage::RecentPlays(_)) && !model.queue.is_empty() {
+        rows.push(
+            button(if english {
+                "Continue"
+            } else {
+                "继续上次播放"
+            })
+            .on_press(Msg::Continue),
+        );
+    }
     for (i, t) in tracks.iter().enumerate() {
         rows.push(
             track_row(
@@ -313,9 +486,10 @@ fn view_subpage(
                 model.liked_ids.contains(&t.id),
                 english,
             )
-            .on_press_hint(
-                Msg::PlayTrackAt(i),
-                if english { "Play" } else { "播放" },
+            .on_press_hint(Msg::PlayTrackAt(i), if english { "Play" } else { "播放" })
+            .on_tertiary(
+                Msg::List(crate::lists::Command::Open(crate::lists::Panel::Actions(i))),
+                if english { "More" } else { "插播 / 歌单" },
             )
             .on_secondary(
                 Msg::ToggleLikeTrack(t.id),
@@ -364,7 +538,11 @@ fn mini_player_bar(
         0.0
     };
 
-    let thumb = if let Some((path, _)) = covers.get_or_fetch(&track.cover_url) {
+    let thumb = if let Some(path) = model
+        .file_cover
+        .clone()
+        .or_else(|| covers.get_or_fetch(&track.cover_url).map(|pair| pair.0))
+    {
         image(ImageSource::File(path))
             .aspect(1.0)
             .radius(10.0)
@@ -440,8 +618,55 @@ fn mini_player_bar(
     bar
 }
 
-fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> Option<Element<Msg>> {
+fn build_overlay(
+    model: &UiModel,
+    dict: Option<&Dictionary>,
+    english: bool,
+) -> Option<Element<Msg>> {
     match model.overlay.as_ref()? {
+        Overlay::History => Some(
+            dialog(
+                if english {
+                    "Clear local listening data?"
+                } else {
+                    "清空本机记录？"
+                },
+                if english {
+                    "Includes recent plays, searches and statistics."
+                } else {
+                    "包含最近播放、搜索历史与周报。"
+                },
+            )
+            .action(if english { "Cancel" } else { "取消" }, Msg::CloseOverlay)
+            .action(
+                if english { "Clear" } else { "清空" },
+                Msg::Data(crate::personal::Data::Clear),
+            )
+            .on_back(Msg::CloseOverlay)
+            .into(),
+        ),
+        Overlay::Clean(_, art, size) => Some(
+            dialog(
+                match (art, english) {
+                    (true, true) => "Remove this cover?",
+                    (false, true) => "Remove cached audio?",
+                    (true, false) => "移除此曲封面？",
+                    (false, false) => "移除本曲缓存音频？",
+                },
+                format!(
+                    "{} {:.1} KiB",
+                    if english { "Reclaim" } else { "可释放" },
+                    *size as f64 / 1024.
+                ),
+            )
+            .action(if english { "Cancel" } else { "取消" }, Msg::CloseOverlay)
+            .action(
+                if english { "Remove" } else { "确认清理" },
+                Msg::ConfirmClean,
+            )
+            .on_back(Msg::CloseOverlay)
+            .into(),
+        ),
         Overlay::ClearCache => {
             let size = model.cache_bytes as f64 / 1048576.0;
             let count = model.offline_tracks.len();
@@ -558,52 +783,102 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
             )
         }
         Overlay::PlayerMenu => {
-            let mut m = menu(if english { "CloudWave Menu" } else { "云音快捷菜单" })
-                .item(
-                    Icon::Bolt,
-                    if english { "Personal FM" } else { "开启私人漫游" },
-                    Msg::OpenPersonalFm,
-                )
-                .item(
-                    Icon::Star,
-                    if english { "Daily 30" } else { "每日推荐歌曲" },
-                    Msg::OpenDailySongs,
-                )
-                .item(
-                    Icon::Speaker,
-                    if english {
-                        "Audio Quality"
-                    } else {
-                        "切换播放音质"
-                    },
-                    Msg::OpenQualityPicker,
-                )
-                .item(
-                    Icon::Sun,
-                    if english { "Switch Theme" } else { "切换界面主题" },
-                    Msg::OpenThemePicker,
-                )
-                .item(
-                    Icon::Clock,
-                    if english { "Sleep Timer" } else { "定时关闭" },
-                    Msg::OpenSleepPicker,
-                )
-                .item(
-                    Icon::Person,
-                    if english { "QR Login" } else { "扫码登录账号" },
-                    Msg::OpenQrLogin,
-                )
-                .item(
-                    Icon::Network,
-                    if english {
-                        "Phone Companion"
-                    } else {
-                        "局域网手机助手"
-                    },
-                    Msg::OpenCompanion,
-                )
-                .on_back(Msg::CloseOverlay);
-            m = m.item(Icon::Restart, if english { "Refresh Discover" } else { "刷新发现页" }, Msg::RefreshDiscover);
+            let mut m = menu(if english {
+                "CloudWave Menu"
+            } else {
+                "云音快捷菜单"
+            })
+            .item(
+                Icon::Grid,
+                if english {
+                    "Lyrics & artwork"
+                } else {
+                    "歌词与封面"
+                },
+                Msg::Metadata,
+            )
+            .item(
+                Icon::Speaker,
+                if english {
+                    "Playback & sound"
+                } else {
+                    "播放与音效"
+                },
+                Msg::OpenSound,
+            )
+            .item(
+                Icon::Bolt,
+                if english {
+                    "Personal FM"
+                } else {
+                    "开启私人漫游"
+                },
+                Msg::OpenPersonalFm,
+            )
+            .item(
+                Icon::Star,
+                if english {
+                    "Daily 30"
+                } else {
+                    "每日推荐歌曲"
+                },
+                Msg::OpenDailySongs,
+            )
+            .item(
+                Icon::Speaker,
+                if english {
+                    "Audio Quality"
+                } else {
+                    "切换播放音质"
+                },
+                Msg::OpenQualityPicker,
+            )
+            .item(
+                Icon::Sun,
+                if english {
+                    "Switch Theme"
+                } else {
+                    "切换界面主题"
+                },
+                Msg::OpenThemePicker,
+            )
+            .item(
+                Icon::Clock,
+                if english {
+                    "Sleep Timer"
+                } else {
+                    "定时关闭"
+                },
+                Msg::OpenSleepPicker,
+            )
+            .item(
+                Icon::Person,
+                if english {
+                    "QR Login"
+                } else {
+                    "扫码登录账号"
+                },
+                Msg::OpenQrLogin,
+            )
+            .item(
+                Icon::Network,
+                if english {
+                    "Phone Companion"
+                } else {
+                    "局域网手机助手"
+                },
+                Msg::OpenCompanion,
+            )
+            .on_back(Msg::CloseOverlay);
+            m = m.item(
+                Icon::Restart,
+                if english {
+                    "Refresh Discover"
+                } else {
+                    "刷新发现页"
+                },
+                Msg::RefreshDiscover,
+            );
             if model.queue.get(model.queue_index).is_some() {
                 m = m.item(
                     Icon::ChevronRight,
@@ -618,13 +893,18 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
             Some(m.into())
         }
         Overlay::QualityPicker => {
+            let selected = if model.tab == MainTab::Playing {
+                model.preferred_quality()
+            } else {
+                model.settings.quality
+            };
             let labels: Vec<String> = AudioQuality::ALL
                 .iter()
                 .map(|q| q.label(english).to_string())
                 .collect();
             let cur = AudioQuality::ALL
                 .iter()
-                .position(|&q| q == model.settings.quality)
+                .position(|&q| q == selected)
                 .unwrap_or(1);
             Some(
                 picker(
@@ -664,7 +944,7 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
         }
         Overlay::SleepPicker => {
             let options = [None, Some(15), Some(30), Some(60)];
-            let labels: Vec<String> = options
+            let mut labels: Vec<String> = options
                 .iter()
                 .map(|m| match m {
                     None => if english { "Off" } else { "关闭" }.into(),
@@ -677,16 +957,49 @@ fn build_overlay(model: &UiModel, dict: Option<&Dictionary>, english: bool) -> O
                     }
                 })
                 .collect();
+            labels.push(
+                if english {
+                    "After this track"
+                } else {
+                    "播完这首再停"
+                }
+                .into(),
+            );
+            if model.transport.album && model.play_mode != crate::ncm::models::PlayMode::Shuffle {
+                labels.push(
+                    if english {
+                        "After this album"
+                    } else {
+                        "播完这张专辑再停"
+                    }
+                    .into(),
+                );
+            }
             let cur = options
                 .iter()
                 .position(|&m| m == model.sleep_minutes_selected)
                 .unwrap_or(0);
+            let cur = if model.transport.stop > 0 {
+                (3 + model.transport.stop as usize).min(labels.len() - 1)
+            } else {
+                cur
+            };
             Some(
                 picker(
-                    if english { "Sleep Timer" } else { "定时关闭" },
+                    if english {
+                        "Sleep Timer"
+                    } else {
+                        "定时关闭"
+                    },
                     labels,
                     cur,
-                    move |i| Msg::SetSleepMinutes(options[i]),
+                    move |index| {
+                        if index < options.len() {
+                            Msg::SetSleepMinutes(options[index])
+                        } else {
+                            Msg::StopAfter((index - 3) as u8)
+                        }
+                    },
                 )
                 .on_back(Msg::CloseOverlay)
                 .into(),

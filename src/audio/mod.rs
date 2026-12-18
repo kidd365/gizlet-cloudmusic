@@ -1,4 +1,5 @@
 pub mod decoder;
+pub mod effects;
 pub mod spectrum;
 
 use decoder::{DecoderHandle, PcmRingBuffer, OUTPUT_SAMPLE_RATE};
@@ -17,6 +18,7 @@ static OUTPUT: Mutex<Option<StreamOutput>> = Mutex::new(None);
 
 #[derive(Default)]
 struct OutputState {
+    handed_off: AtomicBool,
     playing: AtomicBool,
     finished: AtomicBool,
     underruns: AtomicU64,
@@ -24,6 +26,10 @@ struct OutputState {
 }
 
 struct StreamOutput {
+    next: Option<Box<StreamOutput>>,
+    fade_start: u64,
+    fade_frames: u64,
+    effects: effects::Processor,
     ring: Arc<PcmRingBuffer>,
     played_frames: Arc<AtomicU64>,
     state: Arc<OutputState>,
@@ -38,6 +44,10 @@ impl StreamOutput {
         state: Arc<OutputState>,
     ) -> Self {
         Self {
+            next: None,
+            fade_start: u64::MAX,
+            fade_frames: 0,
+            effects: effects::Sound::default().processor(None),
             ring,
             played_frames,
             state,
@@ -55,6 +65,57 @@ impl StreamOutput {
     }
 
     fn render(&mut self, samples: &mut [i16]) {
+        for block in samples.chunks_mut(1024) {
+            let before = self.played_frames.load(Ordering::Relaxed);
+            let written = self.read(block);
+            let Some(next) = self.next.as_mut() else {
+                continue;
+            };
+            if Arc::ptr_eq(&self.state, &next.state) {
+                continue;
+            }
+            let ended = self.eof && self.pending.is_empty();
+            let overlap = if self.fade_frames > 0 {
+                self.fade_start
+                    .saturating_sub(before)
+                    .min((written / 2) as u64) as usize
+                    * 2
+            } else {
+                written
+            };
+            if !ended && overlap >= written {
+                continue;
+            }
+            let mut scratch = [0i16; 1024];
+            let requested = if ended { block.len() } else { written };
+            let got = next.read(&mut scratch[..requested - overlap]);
+            for (offset, incoming) in scratch[..got].iter().copied().enumerate() {
+                let index = overlap + offset;
+                if index >= written {
+                    block[index] = incoming;
+                } else {
+                    let phase = (before + index as u64 / 2).saturating_sub(self.fade_start) as f32
+                        / self.fade_frames as f32;
+                    let ratio = phase.min(1.);
+                    block[index] =
+                        (block[index] as f32 * (1. - ratio) + incoming as f32 * ratio) as i16;
+                }
+            }
+            if ended {
+                std::mem::swap(&mut self.ring, &mut next.ring);
+                std::mem::swap(&mut self.pending, &mut next.pending);
+                std::mem::swap(&mut self.played_frames, &mut next.played_frames);
+                std::mem::swap(&mut self.effects, &mut next.effects);
+                self.eof = next.eof;
+                let old = std::mem::replace(&mut self.state, Arc::clone(&next.state));
+                self.fade_start = u64::MAX;
+                self.fade_frames = 0;
+                old.handed_off.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn read(&mut self, samples: &mut [i16]) -> usize {
         let playing = self.state.playing.load(Ordering::Relaxed);
         let mut written = 0;
         while written < samples.len() {
@@ -81,12 +142,19 @@ impl StreamOutput {
             written += count;
         }
         samples[written..].fill(0);
+        self.effects.process(&mut samples[..written]);
         if written > 0 {
             self.played_frames
                 .fetch_add((written / CHANNELS) as u64, Ordering::Relaxed);
         }
         if self.eof && self.pending.is_empty() {
-            self.state.finished.store(true, Ordering::Release);
+            if self
+                .next
+                .as_ref()
+                .is_none_or(|next| Arc::ptr_eq(&next.state, &self.state))
+            {
+                self.state.finished.store(true, Ordering::Release);
+            }
         } else if written < samples.len() {
             if playing {
                 self.state.underruns.fetch_add(1, Ordering::Relaxed);
@@ -95,6 +163,7 @@ impl StreamOutput {
         } else {
             self.state.playing.store(true, Ordering::Relaxed);
         }
+        written
     }
 }
 
@@ -123,6 +192,8 @@ pub enum PlaybackStatus {
 }
 
 pub struct AudioEngine {
+    next: Option<(DecoderHandle, Arc<OutputState>)>,
+    pub transitioned: bool,
     device_ready: bool,
     stream: Option<ffi::AudioStream>,
     decoder: Option<DecoderHandle>,
@@ -140,8 +211,67 @@ impl Default for AudioEngine {
 }
 
 impl AudioEngine {
+    pub fn source_spec(&self) -> Option<(u64, u64)> {
+        let status = &self.decoder.as_ref()?.status;
+        let rate = status.source_rate.load(Ordering::Relaxed);
+        (rate > 0).then(|| (rate, status.source_bits.load(Ordering::Relaxed)))
+    }
+    pub fn effects(&mut self, processor: effects::Processor) {
+        if let Some(output) = OUTPUT.lock().unwrap().as_mut() {
+            output.effects = processor;
+        }
+    }
+
+    pub fn volume(&self, ratio: f32) {
+        if let Some(stream) = self.stream {
+            unsafe {
+                ffi::SetAudioStreamVolume(stream, ratio.clamp(0., 1.));
+            }
+        }
+    }
+
+    pub fn cancel_next(&mut self) {
+        if self.next.is_some() {
+            let mut output = OUTPUT.lock().unwrap();
+            if self.output.handed_off.load(Ordering::Acquire) {
+                return;
+            }
+            if let Some(output) = output.as_mut() {
+                output.next = None;
+            }
+            self.next = None;
+        }
+    }
+
+    pub fn prepare(
+        &mut self,
+        decoder: DecoderHandle,
+        crossfade: u8,
+        processor: effects::Processor,
+    ) {
+        let mut next = StreamOutput::new(
+            Arc::clone(&decoder.ring),
+            Arc::clone(&decoder.status.played_frames),
+            Arc::default(),
+        );
+        next.effects = processor;
+        let duration = self.duration();
+        let fade = f64::from(crossfade)
+            .min(duration / 2.)
+            .min(decoder.status.duration() / 2.);
+        let state = Arc::clone(&next.state);
+        let next = Box::new(next);
+        if let Some(output) = OUTPUT.lock().unwrap().as_mut() {
+            output.fade_frames = (fade * f64::from(OUTPUT_SAMPLE_RATE)) as u64;
+            output.fade_start = ((duration - fade) * f64::from(OUTPUT_SAMPLE_RATE)) as u64;
+            output.next = Some(next);
+            self.next = Some((decoder, state));
+        }
+    }
     pub fn new() -> Self {
         Self {
+            next: None,
+            transitioned: false,
             device_ready: false,
             stream: None,
             decoder: None,
@@ -178,6 +308,7 @@ impl AudioEngine {
         self.stop();
         self.last_error = None;
         self.track_finished = false;
+        self.output.handed_off.store(false, Ordering::Relaxed);
         self.status = PlaybackStatus::Loading;
         if let Some(stream) = self.stream {
             let mut output = StreamOutput::new(
@@ -228,6 +359,8 @@ impl AudioEngine {
     }
 
     pub fn stop(&mut self) {
+        self.next = None;
+        self.transitioned = false;
         if let Some(stream) = self.stream {
             unsafe {
                 ffi::StopAudioStream(stream);
@@ -240,6 +373,7 @@ impl AudioEngine {
     }
 
     pub fn seek(&mut self, secs: f64) {
+        self.cancel_next();
         if let Some(dec) = &self.decoder {
             let mut output = OUTPUT.lock().unwrap();
             dec.ring.seek(secs);
@@ -265,6 +399,21 @@ impl AudioEngine {
 
     pub fn tick(&mut self, analyze_spectrum: bool) {
         self.ensure_device();
+        if self.output.handed_off.swap(false, Ordering::Acquire) {
+            if let Some((decoder, state)) = self.next.take() {
+                if let Some(output) = OUTPUT.lock().unwrap().as_mut() {
+                    output.next = None;
+                }
+                decoder.active.store(true, Ordering::Relaxed);
+                self.decoder = Some(decoder);
+                state.underruns.fetch_add(
+                    self.output.underruns.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                self.output = state;
+                self.transitioned = true;
+            }
+        }
         let Some(dec) = &self.decoder else {
             if analyze_spectrum {
                 self.spectrum.decay();
@@ -335,6 +484,37 @@ mod tests {
 
     fn test_output() -> StreamOutput {
         StreamOutput::new(PcmRingBuffer::new(), Arc::default(), Arc::default())
+    }
+
+    #[test]
+    fn same_callback_handoff_and_overlap_accounting() {
+        for fade in [0usize, 250] {
+            let mut output = test_output();
+            let next = test_output();
+            let cancel = AtomicBool::new(false);
+            let old = output.state.clone();
+            assert!(output.ring.push_blocking(&[20000; 2000], &cancel));
+            assert!(next.ring.push_blocking(&[10000; 4000], &cancel));
+            output.ring.set_eof();
+            next.ring.set_eof();
+            output.fade_frames = fade as u64;
+            output.fade_start = 1000 - fade as u64;
+            output.next = Some(Box::new(next));
+            let mut result = vec![0; (3000 - fade) * 2];
+            output.render(&mut result);
+            assert!(old.handed_off.load(Ordering::Acquire));
+            assert_eq!(output.played_frames.load(Ordering::Relaxed), 2000);
+            assert!(result.iter().all(|value| (10000..=20000).contains(value)));
+            assert_eq!(old.underruns.load(Ordering::Relaxed), 0);
+            assert_eq!(output.state.underruns.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                result
+                    .iter()
+                    .filter(|value| **value < 20000 && **value > 10000)
+                    .count(),
+                fade.saturating_sub(1) * 2
+            );
+        }
     }
 
     #[test]

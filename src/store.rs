@@ -108,6 +108,15 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub no_stats: bool,
+    pub stage: u8,
+    pub power: u8,
+    pub large_ui: bool,
+    pub sound: crate::audio::effects::Sound,
+    pub wifi: std::collections::BTreeMap<String, AudioQuality>,
+    pub lyric_layout: u8,
+    pub translation_first: bool,
+    pub start: crate::local::StartPage,
     pub quality: AudioQuality,
     pub theme: ThemeKind,
     pub visualizer: VisualizerKind,
@@ -123,6 +132,15 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            start: Default::default(),
+            no_stats: false,
+            stage: 0,
+            power: 0,
+            large_ui: false,
+            sound: Default::default(),
+            wifi: Default::default(),
+            lyric_layout: 0,
+            translation_first: false,
             quality: AudioQuality::ExHigh,
             theme: ThemeKind::CrimsonPulse,
             visualizer: VisualizerKind::SpectrumBars,
@@ -146,6 +164,8 @@ pub struct SessionFile {
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AppStateFile {
+    pub library: crate::local::Preferences,
+    pub resume_ms: u64,
     pub settings: AppSettings,
     pub play_mode: PlayMode,
     pub queue: Vec<Track>,
@@ -158,6 +178,14 @@ pub struct AppStateFile {
 pub struct Store {
     pub save_dir: PathBuf,
     pub cache_dir: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    track_id: u64,
+    queue_index: usize,
+    position_ms: u64,
+    week: crate::personal::Week,
 }
 
 impl Store {
@@ -217,16 +245,53 @@ impl Store {
 
     pub fn load_state(&self) -> AppStateFile {
         let path = self.save_dir.join("state.json");
-        fs::read_to_string(path)
+        let mut state: AppStateFile = fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(point) = fs::read(self.save_dir.join("position.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Checkpoint>(&bytes).ok())
+        {
+            if let Some(song) = state
+                .queue
+                .get(state.queue_index)
+                .filter(|song| song.id == point.track_id && state.queue_index == point.queue_index)
+            {
+                state.resume_ms = point.position_ms;
+                if song.local.is_some() {
+                    state.library.positions.insert(song.id, point.position_ms);
+                }
+                state.library.week = point.week;
+            }
+        }
+        state
+    }
+
+    pub fn checkpoint(
+        &self,
+        track_id: u64,
+        queue_index: usize,
+        position_ms: u64,
+        week: &crate::personal::Week,
+    ) {
+        let point = Checkpoint {
+            track_id,
+            queue_index,
+            position_ms,
+            week: week.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&point) {
+            write_atomic_secure(&self.save_dir.join("position.json"), &bytes, true);
+        }
     }
 
     pub fn save_state(&self, state: &AppStateFile) {
         let path = self.save_dir.join("state.json");
-        if let Ok(json) = serde_json::to_string_pretty(state) {
-            write_atomic_secure(&path, json.as_bytes(), false);
+        if let Ok(json) = serde_json::to_string(state) {
+            if write_atomic_secure(&path, json.as_bytes(), false) {
+                let _ = fs::remove_file(self.save_dir.join("position.json"));
+            }
         }
     }
 
@@ -235,14 +300,17 @@ impl Store {
     }
 }
 
-fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) {
+pub fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) -> bool {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     use std::io::Write;
-    let tmp = path.with_extension("tmp");
+    let Ok(serial) = getrandom::u64() else {
+        return false;
+    };
+    let tmp = path.with_extension(format!("{serial}.tmp"));
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -256,8 +324,12 @@ fn write_atomic_secure(path: &Path, bytes: &[u8], mode_0600: bool) {
         }
         #[cfg(not(unix))]
         let _ = mode_0600;
-        let _ = fs::rename(&tmp, path);
+        if fs::rename(&tmp, path).is_ok() {
+            return true;
+        }
     }
+    let _ = fs::remove_file(&tmp);
+    false
 }
 
 #[cfg(test)]

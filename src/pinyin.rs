@@ -9,6 +9,17 @@ pub const CANDIDATE_PAGE_SIZE: usize = 7;
 pub struct Dictionary(HashMap<String, Vec<char>>);
 
 impl Dictionary {
+    pub fn initials(&self) -> HashMap<char, HashSet<char>> {
+        let mut reverse = HashMap::<char, HashSet<char>>::new();
+        for (key, characters) in &self.0 {
+            if let Some(initial) = key.chars().next() {
+                for character in characters {
+                    reverse.entry(*character).or_default().insert(initial);
+                }
+            }
+        }
+        reverse
+    }
     pub fn load() -> io::Result<Self> {
         let mut file = std::env::var_os("GIZLET_APP_DIR")
             .and_then(|dir| std::fs::File::open(PathBuf::from(dir).join("pinyin.tsv")).ok());

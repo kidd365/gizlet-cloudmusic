@@ -1,14 +1,100 @@
+use crate::personal::Data;
 use crate::state::{Msg, UiModel};
 use rayui::prelude::*;
 
 pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
     let mut col = column::<Msg>([]).gap(6.0).fill_width();
+    let label = |en: &'static str, zh: &'static str| if english { en } else { zh };
+    col = col
+        .child(
+            list_row(label("Listening & backup", "周报、隐私与备份"))
+                .on_press(Msg::Data(Data::Open)),
+        )
+        .child(
+            list_row(if model.library.matches.paused {
+                label("Resume metadata matching", "恢复联网匹配")
+            } else {
+                label("Pause metadata matching", "暂停全部联网匹配")
+            })
+            .detail(label(
+                "Local files play without matching",
+                "暂停后保留本地资料",
+            ))
+            .on_press(Msg::PauseMatching),
+        )
+        .child(
+            list_row(label("Large text", "全局大字"))
+                .trailing(Trailing::Value(
+                    if model.settings.large_ui {
+                        label("On", "开")
+                    } else {
+                        label("Off", "关")
+                    }
+                    .into(),
+                ))
+                .on_press(Msg::Data(Data::Large)),
+        )
+        .child(
+            list_row(label("Player style", "播放页样式"))
+                .trailing(Trailing::Value(
+                    [
+                        label("Vinyl", "黑胶"),
+                        label("Cassette", "磁带"),
+                        label("Meters", "双表头"),
+                        label("Still", "静态封面"),
+                    ][usize::from(model.settings.stage % 4)]
+                    .into(),
+                ))
+                .on_press(Msg::Data(Data::Stage)),
+        )
+        .child(
+            list_row(label("Power saver", "前台省电"))
+                .trailing(Trailing::Value(
+                    [
+                        label("Off", "关闭"),
+                        label("On", "开启"),
+                        label("Auto ≤20%", "低电量自动"),
+                    ][usize::from(model.settings.power % 3)]
+                    .into(),
+                ))
+                .on_press(Msg::Data(Data::Power)),
+        );
+    col = col.child(
+        list_row(if english {
+            "Playback & sound"
+        } else {
+            "播放与音效"
+        })
+        .on_press(Msg::OpenSound),
+    );
+    if let Some(name) = &model.network {
+        col = col.child(
+            list_row(format!("Wi-Fi · {name}"))
+                .trailing(Trailing::Value(
+                    model.preferred_quality().label(english).into(),
+                ))
+                .on_press(Msg::NetworkQuality),
+        );
+    }
+    col = col.child(
+        list_row(if english { "Start page" } else { "启动页" })
+            .trailing(Trailing::Value(model.settings.start.label(english).into()))
+            .on_press(Msg::CycleStart),
+    );
 
     // Account
-    col = col.child(section(if english { "Account" } else { "账号与会员" }));
+    col = col.child(section(if english {
+        "Account"
+    } else {
+        "账号与会员"
+    }));
     if let Some(prof) = &model.profile {
         let vip_label = if prof.is_vip() {
-            if english { "VIP Active" } else { "黑胶 VIP 生效中" }
+            if english {
+                "VIP Active"
+            } else {
+                "黑胶 VIP 生效中"
+            }
         } else if english {
             "Standard"
         } else {
@@ -168,6 +254,8 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         "系统与后台播放"
     }));
     let sleep_val = match model.sleep_minutes_selected {
+        _ if model.transport.stop == 1 => label("Track end", "曲终停止").into(),
+        _ if model.transport.stop == 2 => label("Album end", "专辑结束").into(),
         Some(m) => {
             if english {
                 format!("{m} min")

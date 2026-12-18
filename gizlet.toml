@@ -1,7 +1,7 @@
 id = "io.github.kidd365.cloudmusic"
 name = "云音"
-version = "0.2.1"
-description = "Stream NetEase Cloud Music on Gizlet handhelds with QR sign-in, large lyrics and background playback. Try three original instrumental tracks in the web player."
+version = "0.3.0"
+description = "Play TF2 music offline or stream NetEase Cloud Music with synchronized lyrics, playlists and background audio. Try three original tracks in the browser."
 runtime = 1
 color = "#E8284A"
 kind = "app"
@@ -24,8 +24,8 @@ zh-CN = "云音"
 en = "CloudWave"
 
 [descriptions]
-zh-CN = "掌机端支持网易云音乐扫码登录、后台听歌、大字双语歌词、私人漫游与限时缓存。网页端可用手柄试听三首原创器乐曲。"
-en = "Stream NetEase Cloud Music on Gizlet handhelds with QR sign-in, large lyrics and background playback. Try three original instrumental tracks in the web player."
+zh-CN = "掌机端可离线播放 TF2 音乐，支持分轨、本机歌单、双语歌词、网易云扫码登录及后台听歌。网页端可用手柄试听三首原创器乐曲。"
+en = "Play TF2 music offline or stream NetEase Cloud Music with synchronized lyrics, playlists and background audio. Try three original tracks in the browser."
 
 [about]
 en = "store/about.en.md"

@@ -39,6 +39,10 @@ pub struct CoverManager {
 }
 
 impl CoverManager {
+    pub fn remove(&self, url: &str) {
+        self.memory.lock().unwrap().remove(url);
+        let _ = fs::remove_file(cover_file_path(&self.covers_dir, url));
+    }
     pub fn new(cache_dir: &Path) -> Arc<Self> {
         let covers_dir = cache_dir.join("covers");
         let _ = fs::create_dir_all(&covers_dir);
@@ -188,6 +192,48 @@ pub struct AudioCache {
 }
 
 impl AudioCache {
+    pub fn exclusive_cover(&self, id: u64) -> Option<String> {
+        let entries = self.entries.lock().unwrap();
+        let url = &entries
+            .iter()
+            .find(|entry| entry.track.id == id)?
+            .track
+            .cover_url;
+        if url.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.track.id != id && entry.track.cover_url == *url)
+        {
+            return None;
+        }
+        Some(url.clone())
+    }
+
+    pub fn remove(&self, id: u64) {
+        self.invalidate_pending();
+        let mut entries = self.entries.lock().unwrap();
+        entries.retain(|entry| {
+            if entry.track.id != id {
+                return true;
+            }
+            let path = self.audio_dir.join(&entry.file_name);
+            fs::remove_file(&path).is_err() && path.exists()
+        });
+        self.save_index_locked(&entries);
+    }
+
+    pub fn summary(&self) -> HashMap<u64, (u64, u64)> {
+        let mut result = HashMap::new();
+        let now = now_secs();
+        for entry in self.entries.lock().unwrap().iter() {
+            let pair = result.entry(entry.track.id).or_insert((0, 0));
+            pair.0 += entry.bytes;
+            if entry.available(now) {
+                pair.1 = pair.1.max(entry.valid_until);
+            }
+        }
+        result
+    }
     pub fn new(cache_dir: &Path, limit_mb: u64) -> Arc<Self> {
         let audio_dir = cache_dir.join("audio");
         let _ = fs::create_dir_all(&audio_dir);
@@ -197,13 +243,15 @@ impl AudioCache {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         entries.retain(|entry| {
-            entry.file_name == format!("{}_{}.bin", entry.track.id, entry.quality.api_level())
+            entry.track.local.is_none()
+                && entry.file_name
+                    == format!("{}_{}.bin", entry.track.id, entry.quality.api_level())
                 && audio_dir.join(&entry.file_name).is_file()
         });
         Arc::new(Self {
             audio_dir,
             index_path,
-            limit_bytes: Mutex::new(limit_mb.max(64) * 1024 * 1024),
+            limit_bytes: Mutex::new(limit_mb.clamp(64, 16384) * 1024 * 1024),
             entries: Mutex::new(entries),
             revision: AtomicU64::new(0),
             generation: AtomicU64::new(0),
@@ -211,7 +259,7 @@ impl AudioCache {
     }
 
     pub fn set_limit_mb(&self, limit_mb: u64) {
-        *self.limit_bytes.lock().unwrap() = limit_mb.max(64) * 1024 * 1024;
+        *self.limit_bytes.lock().unwrap() = limit_mb.clamp(64, 16384) * 1024 * 1024;
         let mut entries = self.entries.lock().unwrap();
         self.prune_locked(&mut entries);
         self.save_index_locked(&entries);
@@ -226,6 +274,23 @@ impl AudioCache {
         self.generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    pub fn callback(
+        self: &Arc<Self>,
+        track: &Track,
+        info: &SongStreamInfo,
+    ) -> Option<Box<dyn FnOnce(PathBuf) + Send>> {
+        if !info.offline || info.is_trial || info.url.is_empty() || track.local.is_some() {
+            return None;
+        }
+        let generation = self.generation.load(Ordering::SeqCst);
+        let track = track.clone();
+        let info = info.clone();
+        let cache = Arc::clone(self);
+        Some(Box::new(move |path| {
+            cache.record_cached(track, &info, &path, generation)
+        }))
+    }
+
     fn digest(path: &Path) -> Option<String> {
         let mut file = fs::File::open(path).ok()?;
         let mut digest = Md5::new();
@@ -236,10 +301,17 @@ impl AudioCache {
     pub fn record_cached(&self, track: Track, info: &SongStreamInfo, path: &Path, generation: u64) {
         let quality = AudioQuality::from_api_level(&info.level);
         let bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-        if bytes < 1024 || info.is_trial || !info.offline || info.valid_until <= now_secs() {
+        if track.local.is_some()
+            || bytes < 1024
+            || info.is_trial
+            || !info.offline
+            || info.valid_until <= now_secs()
+        {
             return;
         }
-        let Some(checksum) = Self::digest(path) else { return };
+        let Some(checksum) = Self::digest(path) else {
+            return;
+        };
         let mut list = self.entries.lock().unwrap();
         if generation != self.generation.load(Ordering::SeqCst) {
             return;
@@ -289,15 +361,23 @@ impl AudioCache {
 
     pub fn available_ids(&self) -> HashSet<u64> {
         let now = now_secs();
-        self.entries.lock().unwrap().iter().filter(|entry| entry.available(now))
-            .map(|entry| entry.track.id).collect()
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.available(now))
+            .map(|entry| entry.track.id)
+            .collect()
     }
 
     pub fn list_offline_tracks(&self) -> Vec<Track> {
         let mut list = self.entries.lock().unwrap();
-        list.sort_by(|a, b| b.last_used.cmp(&a.last_used));
+        list.sort_by_key(|entry| std::cmp::Reverse(entry.last_used));
         let mut seen = HashSet::new();
-        list.iter().filter(|entry| seen.insert(entry.track.id)).map(|entry| entry.track.clone()).collect()
+        list.iter()
+            .filter(|entry| seen.insert(entry.track.id))
+            .map(|entry| entry.track.clone())
+            .collect()
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -309,14 +389,6 @@ impl AudioCache {
         let mut list = self.entries.lock().unwrap();
         for e in list.drain(..) {
             let _ = fs::remove_file(self.audio_dir.join(&e.file_name));
-        }
-        if let Ok(read_dir) = fs::read_dir(&self.audio_dir) {
-            for ent in read_dir.flatten() {
-                let p = ent.path();
-                if p.extension().is_some_and(|e| e == "bin") {
-                    let _ = fs::remove_file(p);
-                }
-            }
         }
         self.save_index_locked(&list);
     }
@@ -353,7 +425,7 @@ impl OfflineTrackEntry {
     }
 }
 
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -370,6 +442,7 @@ mod tests {
         let owner = root.join("owner");
         let cache = AudioCache::new(&owner, 64);
         let track = Track {
+            local: None,
             id: 42, name: "Test".into(), artists: String::new(), artist_id: 0,
             album: String::new(), album_id: 0, cover_url: String::new(),
             duration_ms: 1000, fee: 0, is_cloud: false,
@@ -391,9 +464,19 @@ mod tests {
         cache.clear_all();
         cache.record_cached(track.clone(), &info, &part, generation);
         assert!(cache.available_ids().is_empty());
-        cache.record_cached(track, &info, &part, cache.invalidate_pending());
+        cache.record_cached(track.clone(), &info, &part, cache.invalidate_pending());
+        let mut other = track.clone();
+        other.id = 44;
+        fs::write(&part, [9; 2000]).unwrap();
+        cache.record_cached(other, &info, &part, cache.invalidate_pending());
+        assert_eq!(cache.summary()[&44].0, 2000);
+        cache.remove(44);
+        assert!(!cache.available_ids().contains(&44));
+        assert!(cache.available_ids().contains(&42));
         let quality = AudioQuality::Standard;
-        assert!(AudioCache::new(&root.join("other"), 64).lookup(42, quality, true).is_none());
+        assert!(AudioCache::new(&root.join("other"), 64)
+            .lookup(42, quality, true)
+            .is_none());
         for _ in 0..10 {
             let restored = AudioCache::new(&owner, 64);
             assert!(restored.lookup(42, quality, false).unwrap().url.is_empty());

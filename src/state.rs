@@ -76,6 +76,15 @@ impl PlayingRightView {
 
 #[derive(Clone, Debug)]
 pub enum SubPage {
+    Data,
+    Sound,
+    Lists(crate::lists::Panel),
+    Metadata,
+    Lyrics,
+    Groups(crate::local::browse::Group, Vec<(String, usize)>),
+    Local,
+    Folders,
+    Collection(String, Vec<Track>),
     Playlist(PlaylistDetail),
     Album(AlbumSummary, Vec<Track>),
     Artist(ArtistSummary, Vec<Track>),
@@ -88,6 +97,40 @@ pub enum SubPage {
 impl SubPage {
     pub fn title(&self, english: bool) -> String {
         match self {
+            SubPage::Local => if english {
+                "Local music · TF2"
+            } else {
+                "本地音乐 · TF2"
+            }
+            .into(),
+            SubPage::Data => if english {
+                "Listening & backup"
+            } else {
+                "收听与备份"
+            }
+            .into(),
+            SubPage::Sound => if english {
+                "Playback & sound"
+            } else {
+                "播放与音效"
+            }
+            .into(),
+            SubPage::Lists(panel) => panel.title(english),
+            SubPage::Metadata => if english {
+                "Lyrics & artwork"
+            } else {
+                "歌词与封面"
+            }
+            .into(),
+            SubPage::Lyrics => if english { "Lyrics" } else { "纯歌词" }.into(),
+            SubPage::Groups(group, _) => group.label(english).into(),
+            SubPage::Folders => if english {
+                "Scan folders"
+            } else {
+                "扫描文件夹"
+            }
+            .into(),
+            SubPage::Collection(title, _) => title.clone(),
             SubPage::Playlist(d) => d.summary.name.clone(),
             SubPage::Album(a, _) => a.name.clone(),
             SubPage::Artist(a, _) => a.name.clone(),
@@ -130,12 +173,15 @@ impl SubPage {
             | SubPage::DailySongs(t)
             | SubPage::CloudDrive(t)
             | SubPage::RecentPlays(t) => Some(t),
-            SubPage::OfflineCache => None,
+            SubPage::Collection(_, tracks) => Some(tracks),
+            _ => None,
         }
     }
 }
 
 pub enum Overlay {
+    History,
+    Clean(u64, bool, u64),
     ClearCache,
     Logout,
     QrLogin {
@@ -157,6 +203,12 @@ pub enum Overlay {
 }
 
 pub enum WorkerMsg {
+    Batched(u64,u64,Option<crate::matching::Corrections>),
+    Prefetch(u64, usize, SongStreamInfo),
+    Network(Option<String>),
+    Match(u64, u64, crate::matching::Reply),
+    Scanned(u64, std::io::Result<crate::local::Catalog>),
+    FileAssets(u64, Vec<LyricLine>, Option<PathBuf>),
     MoreTracks(u64, usize, Result<Vec<Track>, String>),
     VerifiedLogin(String, Result<UserProfile, String>),
     DiscoverLoaded {
@@ -204,6 +256,36 @@ pub enum WorkerMsg {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    FolderPermission(PathBuf),
+    PauseMatching,
+    StopAfter(u8),
+    Data(crate::personal::Data),
+    ClearHistory,
+    Sound(crate::transport::Change),
+    OpenSound,
+    CacheSort,
+    OnlyAvailable,
+    Clean(u64, bool),
+    ConfirmClean,
+    NetworkQuality,
+    RetryLow,
+    List(crate::lists::Command),
+    Metadata,
+    Edit(crate::matching::Edit),
+    Browse(crate::local::browse::Group),
+    Filter(crate::local::browse::Filter),
+    LocalSearch,
+    Hide(u64),
+    Page(i8),
+    QueuePage(i8),
+    OpenLocal,
+    OpenFolders,
+    OpenFolder(PathBuf),
+    ToggleFolder(PathBuf),
+    Rescan,
+    Continue,
+    CycleStart,
+    OpenFavorites,
     SelectTab(usize),
     PopSubPage,
     OpenPlaylist(u64),
@@ -283,6 +365,28 @@ pub enum Msg {
 }
 
 pub struct UiModel {
+    pub batch:crate::matching::Batch,
+    pub source_spec: Option<(u64, u64)>,
+    pub device_output: Option<String>,
+    pub private: bool,
+    pub preview: Option<crate::personal::Backup>,
+    pub saving_power: bool,
+    pub transport: crate::transport::Controls,
+    pub album_page: bool,
+    pub cache_summary: std::collections::HashMap<u64, (u64, u64)>,
+    pub by_size: bool,
+    pub only_available: bool,
+    pub network: Option<String>,
+    pub results: crate::matching::Results,
+    pub page: usize,
+    pub queue_page: usize,
+    pub card: Option<crate::local::Card>,
+    pub catalog: crate::local::Catalog,
+    pub library: crate::local::Preferences,
+    pub scan_error: bool,
+    pub scanning: bool,
+    pub file_cover: Option<PathBuf>,
+    pub resume_ms: u64,
     pub tab: MainTab,
     pub subpages: Vec<SubPage>,
     pub origin: Option<(MainTab, Vec<SubPage>)>,

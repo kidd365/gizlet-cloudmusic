@@ -740,6 +740,7 @@ impl NcmClient {
                     .unwrap_or("云盘")
                     .to_string();
                 Some(Track {
+                    local: None,
                     id,
                     name,
                     artists,
@@ -932,6 +933,7 @@ fn parse_track(v: &Value) -> Option<Track> {
     let fee = v.get("fee").and_then(|x| x.as_i64()).unwrap_or(-1);
 
     Some(Track {
+        local: None,
         id,
         name,
         artists,

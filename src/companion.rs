@@ -19,7 +19,10 @@ pub struct CompanionServer {
 
 impl CompanionServer {
     pub fn start(tx: mpsc::Sender<CompanionEvent>) -> Option<Self> {
-        let ip = local_lan_ip()?;
+        Self::listen(tx, &local_lan_ip()?, Duration::from_secs(120))
+    }
+
+    fn listen(tx: mpsc::Sender<CompanionEvent>, ip: &str, lifetime: Duration) -> Option<Self> {
         let server = Server::http(format!("{ip}:0")).ok()?;
         let port = server.server_addr().to_ip()?.port();
         let mut nonce = [0u8; 16];
@@ -28,7 +31,7 @@ impl CompanionServer {
         let url = format!("http://{ip}:{port}/#{token}");
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&stop);
-        let expires = Instant::now() + Duration::from_secs(120);
+        let expires = Instant::now() + lifetime;
         thread::Builder::new()
             .name("cloudwave-companion".into())
             .spawn(move || {
@@ -176,10 +179,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn companion_http_delivers_one_query_and_expires() {
+        let (sender, receiver) = mpsc::channel();
+        let server = CompanionServer::listen(sender, "127.0.0.1", Duration::from_secs(10)).unwrap();
+        let (address, token) = server.url.split_once('#').unwrap();
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(3)))
+                .http_status_as_error(false)
+                .build(),
+        );
+        let mut page = agent.get(address).call().unwrap();
+        assert_eq!(page.status(), 200);
+        assert_eq!(page.headers()["cache-control"], "no-store");
+        assert!(!page.body_mut().read_to_string().unwrap().contains(token));
+        let push = |query: &str| {
+            let body = serde_json::json!({"token":token,"query":query}).to_string();
+            agent
+                .post(format!("{address}api/push"))
+                .send(body.as_bytes())
+        };
+        assert_eq!(push(&"歌".repeat(81)).unwrap().status(), 400);
+        assert_eq!(push("  测试歌曲  ").unwrap().status(), 200);
+        assert!(matches!(receiver.recv_timeout(Duration::from_secs(2)),
+            Ok(CompanionEvent::SearchQuery(query)) if query=="测试歌曲"));
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(push("second").is_err());
+        let (sender, receiver) = mpsc::channel();
+        let _expired = CompanionServer::listen(sender, "127.0.0.1", Duration::ZERO).unwrap();
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Ok(CompanionEvent::Expired)
+        ));
+        let (sender, receiver) = mpsc::channel();
+        let mut dismissed =
+            CompanionServer::listen(sender, "127.0.0.1", Duration::from_secs(120)).unwrap();
+        dismissed.stop();
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(2)),
+            Ok(CompanionEvent::Expired)
+        ));
+    }
+
+    #[test]
     fn only_paired_search_is_accepted() {
-        assert_eq!(decode_search(r#"{"query":" 周 ","token":"abc"}"#, "abc").as_deref(), Some("周"));
+        assert_eq!(
+            decode_search(r#"{"query":" 周 ","token":"abc"}"#, "abc").as_deref(),
+            Some("周")
+        );
         assert!(decode_search(r#"{"query":"test","token":"wrong"}"#, "abc").is_none());
-        assert!(decode_search(r#"{"query":"test","token":"abc","cookie":"unused"}"#, "abc").is_none());
+        assert!(
+            decode_search(r#"{"query":"test","token":"abc","cookie":"unused"}"#, "abc").is_none()
+        );
         assert!(decode_search(r#"{"query":"  ","token":"abc"}"#, "abc").is_none());
     }
 }

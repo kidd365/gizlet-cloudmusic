@@ -115,6 +115,12 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
                     let is_liked = model.liked_ids.contains(&t.id);
                     list_col = list_col.child(
                         track_row(t, i, is_cur, is_liked, english)
+                            .on_tertiary(
+                                Msg::List(crate::lists::Command::Open(
+                                    crate::lists::Panel::Actions(i),
+                                )),
+                                if english { "More" } else { "插播 / 歌单" },
+                            )
                             .on_press_hint(
                                 Msg::PlayTrackAt(i),
                                 if english { "Play" } else { "播放" },

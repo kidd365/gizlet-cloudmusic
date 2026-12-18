@@ -111,6 +111,8 @@ impl PlayMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Track {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<Box<crate::local::FileTrack>>,
     pub id: u64,
     pub name: String,
     pub artists: String,
@@ -172,7 +174,7 @@ pub struct ArtistSummary {
     pub album_size: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     pub time_ms: u64,
     pub text: String,

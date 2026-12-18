@@ -6,6 +6,43 @@ use std::sync::Arc;
 
 pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Element<Msg> {
     let mut col = column::<Msg>([]).gap(12.0).fill_width();
+    let unpin = if english { "Unpin" } else { "取消固定" };
+    for (destination, name) in &model.library.online_pins {
+        col = col.child(
+            list_row(name)
+                .icon(Icon::Star)
+                .on_press(destination.open())
+                .on_secondary(
+                    Msg::List(crate::lists::Command::PinOnline(*destination, name.clone())),
+                    unpin,
+                ),
+        );
+    }
+    for (index, list) in model
+        .library
+        .lists
+        .iter()
+        .enumerate()
+        .filter(|(_, list)| list.pinned)
+    {
+        col = col.child(
+            list_row(&list.name)
+                .icon(Icon::Star)
+                .on_press(Msg::List(crate::lists::Command::Play(index)))
+                .on_secondary(Msg::List(crate::lists::Command::Pin(index)), unpin),
+        );
+    }
+    for pinned in &model.library.pins {
+        col = col.child(
+            list_row(pinned.title(english))
+                .icon(Icon::Star)
+                .on_press(Msg::Filter(pinned.clone()))
+                .on_secondary(
+                    Msg::List(crate::lists::Command::PinFilter(pinned.clone())),
+                    unpin,
+                ),
+        );
+    }
 
     // 1. Account / VIP Hero Card
     let hero = if let Some(prof) = &model.profile {
@@ -84,7 +121,6 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
                 .fill_width(),
                 button(if english { "QR Login" } else { "扫码登录" })
                     .button_style(ButtonStyle::Filled)
-                    .autofocus()
                     .on_press(Msg::OpenQrLogin),
             ])
             .gap(14.0)
@@ -93,21 +129,52 @@ pub fn view(model: &UiModel, covers: &Arc<CoverManager>, english: bool) -> Eleme
         )
         .fill_width()
     };
-    col = col.child(hero);
+    col = col
+        .child(
+            list_row(if english {
+                "Local music · TF2"
+            } else {
+                "本地音乐 · TF2"
+            })
+            .icon(Icon::Storage)
+            .autofocus()
+            .trailing(Trailing::Chevron)
+            .on_press(Msg::OpenLocal),
+        )
+        .child(
+            list_row(if english {
+                "My playlists"
+            } else {
+                "本机歌单"
+            })
+            .icon(Icon::Grid)
+            .on_press(Msg::List(crate::lists::Command::Open(
+                crate::lists::Panel::Lists,
+            ))),
+        )
+        .child(hero);
 
     // 2. Quick Access Grid
     let cache_mb = model.cache_bytes as f64 / (1024.0 * 1024.0);
     let quick = row([
-        button(if english { "Liked Songs" } else { "我喜欢的音乐" })
-            .icon(Icon::Star)
-            .button_style(ButtonStyle::Filled)
-            .fill_width()
-            .on_press(Msg::OpenLikedPlaylist),
-        button(if english { "Cloud Drive" } else { "音乐云盘" })
-            .icon(Icon::Storage)
-            .button_style(ButtonStyle::Tonal)
-            .fill_width()
-            .on_press(Msg::OpenCloudDrive),
+        button(if english {
+            "Liked Songs"
+        } else {
+            "我喜欢的音乐"
+        })
+        .icon(Icon::Star)
+        .button_style(ButtonStyle::Filled)
+        .fill_width()
+        .on_press(Msg::OpenLikedPlaylist),
+        button(if english {
+            "Cloud Drive"
+        } else {
+            "音乐云盘"
+        })
+        .icon(Icon::Storage)
+        .button_style(ButtonStyle::Tonal)
+        .fill_width()
+        .on_press(Msg::OpenCloudDrive),
         button(if english { "Recent" } else { "最近播放" })
             .icon(Icon::Clock)
             .button_style(ButtonStyle::Tonal)
