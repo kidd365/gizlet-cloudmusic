@@ -15,7 +15,7 @@ Avant-garde Rust NetEase Cloud Music player for Gizlet OS handhelds (R36S / R36M
 
 ## Playing music
 
-**AirPlay audio (native app)**. On the Now Playing stage, select AirPlay at the right end of the playback controls. The picker searches the local network for seven seconds. Select a speaker with A, search again, or close with B. Playback stays on the current output during discovery and connection. To disconnect, open AirPlay and select Switch to this device. If a connected receiver drops out, CloudWave pauses.
+**AirPlay audio (native app)**. On the Now Playing stage, select AirPlay at the right end of the playback controls. The picker searches for up to 12 seconds. Alongside multicast browsing, it sends queries from a temporary port on each active LAN interface so speakers can reply directly. Select a speaker with A, search again, or close with B. Playback stays on the current output during discovery and connection. To disconnect, open AirPlay and select Switch to this device. If a connected receiver drops out, CloudWave pauses.
 
 Use trusted Wi-Fi. Discovery uses mDNS (`_raop._tcp` and `_airplay._tcp`) on private or link-local IPv4 networks. The sender streams unencrypted AirPlay 1 audio (RAOP, stereo 44.1 kHz, 16-bit ALAC over UDP). Account credentials, source URLs and local paths stay on the handheld. Passwords, PIN pairing and AirPlay 2-only receivers are unsupported.
 
