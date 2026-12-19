@@ -427,10 +427,9 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
                 "App 44100 Hz · 16 bit · stereo",
                 "应用 44100 Hz · 16 bit · 双声道"
             ),
-            model
-                .device_output
-                .as_deref()
-                .unwrap_or(label("Device unknown", "设备输出未知"))
+            model.airplay.as_ref().map(|cast| format!("AirPlay · {}", cast.name))
+                .unwrap_or_else(|| model.device_output.clone()
+                    .unwrap_or_else(|| label("Device unknown", "设备输出未知").into()))
         ))
         .role(Role::OnSurfaceVariant)
         .wrap()

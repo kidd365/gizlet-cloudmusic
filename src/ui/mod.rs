@@ -1,6 +1,7 @@
 pub mod discover;
 pub mod library;
 mod local;
+pub(crate) mod lyrics;
 pub mod playing;
 pub mod search;
 pub mod settings;
@@ -624,6 +625,13 @@ fn build_overlay(
     english: bool,
 ) -> Option<Element<Msg>> {
     match model.overlay.as_ref()? {
+        Overlay::AirPlay(list) => Some(airplay_picker(list, model, english)),
+        Overlay::Connecting(cast) => Some(
+            dialog("AirPlay", format!("{} {}…", if english { "Connecting to" } else { "正在连接" }, cast.name))
+                .action(if english { "Cancel" } else { "取消" }, Msg::CloseOverlay)
+                .on_back(Msg::CloseOverlay)
+                .into(),
+        ),
         Overlay::History => Some(
             dialog(
                 if english {
@@ -1010,6 +1018,61 @@ fn build_overlay(
             Some(build_search_keyboard(ed, dict, english))
         }
     }
+}
+
+fn airplay_picker(list: &crate::airplay::Discovery, model: &UiModel, english: bool) -> Element<Msg> {
+    let label = |en: &'static str, zh: &'static str| if english { en } else { zh };
+    let mut rows = Vec::new();
+    if let Some(cast) = &model.airplay {
+        rows.push(
+            list_row(label("Switch to this device", "切回本机播放"))
+                .icon(Icon::Speaker)
+                .trailing(Trailing::Value(cast.name.clone()))
+                .on_press(Msg::PlayHere)
+                .autofocus(),
+        );
+    }
+    for device in list.devices() {
+        if model.airplay.as_ref().is_some_and(|cast| cast.address == device.address) {
+            continue;
+        }
+        let detail = if device.supported {
+            device.address.ip().to_string()
+        } else {
+            label("Requires pairing / unsupported", "需配对或不兼容").into()
+        };
+        let mut item = list_row(&device.name)
+            .icon(Icon::Wifi)
+            .key(("receiver", device.address))
+            .trailing(Trailing::Value(detail))
+            .disabled(!device.supported)
+            .on_press(Msg::Cast(device.address));
+        if rows.is_empty() {
+            item = item.autofocus();
+        }
+        rows.push(item);
+    }
+    let status = if list.failed {
+        label("Cannot start discovery. Check Wi-Fi.", "搜索失败，请检查 Wi-Fi 连接")
+    } else if list.searching() {
+        label("Searching this network for speakers…", "正在搜索同一局域网内的音频设备…")
+    } else if rows.is_empty() {
+        label("No devices found. Check AirPlay and Wi-Fi.", "未发现设备，请确认已开启 AirPlay 并连接同一 Wi-Fi")
+    } else {
+        label("Choose audio output", "选择声音输出设备")
+    };
+    let empty = rows.is_empty();
+    let mut refresh = list_row(label("Search again", "重新搜索"))
+        .icon(Icon::Restart)
+        .on_press(Msg::OpenAirPlay);
+    if empty {
+        refresh = refresh.autofocus();
+    }
+    rows.push(refresh);
+    dialog(label("AirPlay", "AirPlay 隔空投送"), status)
+        .content(column(rows).fill_width())
+        .on_back(Msg::CloseOverlay)
+        .into()
 }
 
 fn build_search_keyboard(

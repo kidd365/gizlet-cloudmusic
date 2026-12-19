@@ -180,6 +180,8 @@ impl SubPage {
 }
 
 pub enum Overlay {
+    AirPlay(Box<crate::airplay::Discovery>),
+    Connecting(crate::airplay::Cast),
     History,
     Clean(u64, bool, u64),
     ClearCache,
@@ -339,6 +341,9 @@ pub enum Msg {
     OpenQrLogin,
     RefreshQrLogin,
     OpenCompanion,
+    OpenAirPlay,
+    Cast(std::net::SocketAddr),
+    PlayHere,
     CloseOverlay,
     OpenMenu,
     OpenQualityPicker,
@@ -365,6 +370,7 @@ pub enum Msg {
 }
 
 pub struct UiModel {
+    pub airplay: Option<crate::airplay::Cast>,
     pub batch:crate::matching::Batch,
     pub source_spec: Option<(u64, u64)>,
     pub device_output: Option<String>,

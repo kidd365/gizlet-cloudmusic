@@ -21,6 +21,10 @@ pub fn view(
     cover_accent: Option<Color>,
     english: bool,
 ) -> Element<Msg> {
+    let airplay = button("AirPlay")
+        .key("stage_airplay")
+        .button_style(if model.airplay.is_some() { ButtonStyle::Filled } else { ButtonStyle::Outlined })
+        .on_press_hint(Msg::OpenAirPlay, if english { "AirPlay" } else { "隔空投送" });
     let current = model.queue.get(model.queue_index);
     let Some(track) = current else {
         let mut empty = column([
@@ -48,6 +52,7 @@ pub fn view(
                 button(if english { "Go Discover" } else { "去发现音乐" })
                     .button_style(ButtonStyle::Tonal)
                     .on_press(Msg::SelectTab(0)),
+                airplay,
             ])
             .gap(12.0),
             spacer().fill_height(),
@@ -529,22 +534,22 @@ pub fn view(
         }
     };
 
+    let skip = |label, icon, message| {
+        let control = button(label)
+            .button_style(ButtonStyle::Tonal)
+            .on_press(message);
+        if compact { control } else { control.icon(icon) }
+    };
     let transport = row([
         button(model.play_mode.label(english))
             .button_style(ButtonStyle::Tonal)
             .on_press(Msg::CyclePlayMode),
-        button(if english { "Prev" } else { "上一首" })
-            .icon(Icon::ChevronLeft)
-            .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::PrevTrack),
+        skip(if english { "Prev" } else { "上一首" }, Icon::ChevronLeft, Msg::PrevTrack),
         button(play_label)
             .button_style(ButtonStyle::Filled)
             .autofocus()
             .on_press_hint(Msg::TogglePlayPause, if audio_status == PlaybackStatus::Loading { if english { "Pause" } else { "暂停" } } else { play_label }),
-        button(if english { "Next" } else { "下一首" })
-            .icon(Icon::ChevronRight)
-            .button_style(ButtonStyle::Tonal)
-            .on_press(Msg::NextTrack),
+        skip(if english { "Next" } else { "下一首" }, Icon::ChevronRight, Msg::NextTrack),
         button(if is_liked { "♥" } else { "♡" })
             .button_style(if is_liked {
                 ButtonStyle::Filled
@@ -563,8 +568,9 @@ pub fn view(
         } else {
             Msg::OpenQualityPicker
         }),
+        airplay,
     ])
-    .gap(8.0)
+    .gap(if compact { 4.0 } else { 6.0 })
     .justify(Justify::Center)
     .align(Align::Center)
     .fill_width();

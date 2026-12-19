@@ -140,9 +140,11 @@ pub fn view(model: &UiModel, english: bool) -> Element<Msg> {
         .trailing(Trailing::Value(format!("{:+} ms", model.offset_ms())))
         .on_adjust(|delta| Msg::Edit(Edit::Timing(delta)))
         .on_press(Msg::Edit(Edit::Timing(0))),
-        list_row(label("Spacing / lines", "行距与上下文"))
+        list_row(label("Full lyrics spacing", "纯歌词行距"))
             .trailing(Trailing::Value(
-                ["3", "5", "7"][usize::from(model.settings.lyric_layout % 3)].into(),
+                [label("Normal", "标准"), label("Compact", "紧凑"), label("Roomy", "宽松")]
+                    [usize::from(model.settings.lyric_layout % 3)]
+                    .into(),
             ))
             .on_press(Msg::Edit(Edit::Layout)),
         list_row(if model.settings.translation_first {
@@ -267,54 +269,8 @@ pub fn fullscreen(model: &UiModel, position: f64, english: bool) -> Element<Msg>
         .cursor
         .unwrap_or(active)
         .min(model.lyrics.len().saturating_sub(1));
-    let layout = usize::from(model.settings.lyric_layout % 3);
-    let count = [3, 5, 7][layout];
-    let end = (selected.saturating_sub(count / 2) + count).min(model.lyrics.len());
-    let start = end.saturating_sub(count);
-    let mut rows = Vec::new();
-    if model.lyrics.is_empty() {
-        rows.push(text(if english { "No lyrics" } else { "暂无歌词" }));
-    }
-    for (index, line) in model.lyrics.iter().enumerate().take(end).skip(start) {
-        let mut parts = vec![line.text.as_str()];
-        if let Some(translation) = line
-            .trans
-            .as_deref()
-            .filter(|_| model.settings.show_translation)
-        {
-            parts.push(translation);
-            if model.settings.translation_first {
-                parts.reverse();
-            }
-        }
-        let role = if index == selected {
-            Role::Primary
-        } else if index == active {
-            Role::OnSurface
-        } else {
-            Role::OnSurfaceVariant
-        };
-        let style = if index == selected {
-            Type::Title
-        } else if layout == 2 {
-            Type::Caption
-        } else {
-            Type::Body
-        };
-        rows.push(
-            text(parts.join("\n"))
-                .style(style)
-                .text_align(Align::Center)
-                .role(role)
-                .wrap()
-                .fill_width(),
-        );
-    }
-    let content = column(rows)
-        .gap([22., 10., 4.][layout])
-        .center()
+    let content = crate::ui::lyrics::panel(model, selected, active, english)
         .fill()
-        .scroll()
         .autofocus()
         .on_press_hint(
             Msg::Edit(Edit::Jump),
@@ -406,6 +362,7 @@ pub struct Results {
     pub original_cover: Option<PathBuf>,
     pub generation: u64,
     pub cursor: Option<usize>,
+    pub page_start: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -518,11 +475,15 @@ impl UiModel {
             .unwrap_or(0)
     }
     pub fn lyric_time(&self, position: f64) -> u64 {
-        ((position * 1000.) as u64).saturating_add_signed(-i64::from(self.offset_ms()))
+        let delay = self.airplay.as_ref().map_or(0, |cast| cast.source.delay_ms());
+        ((position * 1000.) as u64)
+            .saturating_sub(delay)
+            .saturating_add_signed(-i64::from(self.offset_ms()))
     }
     pub fn active_line(&self, position: f64) -> usize {
+        let now = self.lyric_time(position);
         self.lyrics
-            .partition_point(|line| line.time_ms <= self.lyric_time(position))
+            .partition_point(|line| line.time_ms <= now)
             .saturating_sub(1)
     }
     fn may_match(&self) -> bool {
@@ -626,9 +587,11 @@ impl CloudWaveApp {
             }
             Edit::Full => {
                 self.model.results.cursor = None;
+                self.model.results.page_start = self.now;
                 self.model.subpages.push(SubPage::Lyrics);
             }
             Edit::Line(delta) => {
+                self.model.results.page_start = self.now;
                 let active = self.model.active_line(self.position());
                 self.model.results.cursor = Some(
                     self.model

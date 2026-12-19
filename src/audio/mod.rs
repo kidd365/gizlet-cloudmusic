@@ -16,6 +16,63 @@ const SPECTRUM_SAMPLES: usize = spectrum::FFT_SIZE * CHANNELS;
 
 static OUTPUT: Mutex<Option<StreamOutput>> = Mutex::new(None);
 
+#[derive(Clone, Default)]
+pub(crate) struct RemoteAudio(Arc<Mutex<RemoteState>>);
+
+#[derive(Default)]
+struct RemoteState {
+    playing: bool,
+    volume: f32,
+    reset: u64,
+    buffered: u32,
+    latency: u32,
+}
+
+impl RemoteAudio {
+    pub(crate) fn set_latency(&self, frames: u32) {
+        self.0.lock().unwrap().latency = frames;
+    }
+
+    pub(crate) fn delay_ms(&self) -> u64 {
+        let state = self.0.lock().unwrap();
+        u64::from(state.buffered) * 1000 / u64::from(OUTPUT_SAMPLE_RATE)
+    }
+
+    fn suspend(&self, flush: bool) {
+        let mut state = self.0.lock().unwrap();
+        state.playing = false;
+        state.buffered = 0;
+        if flush {
+            state.reset = state.reset.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn render(&self, samples: &mut [i16]) -> (u64, bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.playing {
+            if let Some(output) = OUTPUT.lock().unwrap().as_mut() {
+                let before = output.played_frames.load(Ordering::Relaxed);
+                output.render(samples);
+                let frames = output
+                    .played_frames
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(before);
+                state.buffered = state
+                    .buffered
+                    .saturating_add(frames as u32)
+                    .min(state.latency);
+                if state.volume < 1. {
+                    for sample in samples {
+                        *sample = (f32::from(*sample) * state.volume) as i16;
+                    }
+                }
+                return (state.reset, true);
+            }
+        }
+        (state.reset, false)
+    }
+}
+
 #[derive(Default)]
 struct OutputState {
     handed_off: AtomicBool,
@@ -196,6 +253,8 @@ pub struct AudioEngine {
     pub transitioned: bool,
     device_ready: bool,
     stream: Option<ffi::AudioStream>,
+    remote: Option<RemoteAudio>,
+    volume: f32,
     decoder: Option<DecoderHandle>,
     pub status: PlaybackStatus,
     pub spectrum: SpectrumAnalyzer,
@@ -222,11 +281,43 @@ impl AudioEngine {
         }
     }
 
-    pub fn volume(&self, ratio: f32) {
+    pub fn volume(&mut self, ratio: f32) {
+        self.volume = ratio.clamp(0., 1.);
+        if let Some(remote) = &self.remote {
+            remote.0.lock().unwrap().volume = self.volume;
+        }
         if let Some(stream) = self.stream {
             unsafe {
-                ffi::SetAudioStreamVolume(stream, ratio.clamp(0., 1.));
+                ffi::SetAudioStreamVolume(stream, self.volume);
             }
+        }
+    }
+
+    pub(crate) fn route(&mut self, target: Option<RemoteAudio>) {
+        let running = self.has_decoder() && self.status != PlaybackStatus::Paused;
+        if let Some(old) = self.remote.take() {
+            old.suspend(true);
+        } else if running {
+            if let Some(stream) = self.stream {
+                unsafe { ffi::StopAudioStream(stream) };
+            }
+        }
+        self.remote = target;
+        if running {
+            self.play_output();
+        }
+    }
+
+    fn play_output(&mut self) {
+        if let Some(remote) = &self.remote {
+            let mut state = remote.0.lock().unwrap();
+            state.volume = self.volume;
+            state.playing = true;
+        } else if let Some(stream) = self.stream {
+            unsafe { ffi::PlayAudioStream(stream) };
+        } else {
+            self.last_error = Some("Audio device unavailable".into());
+            self.stop();
         }
     }
 
@@ -274,6 +365,8 @@ impl AudioEngine {
             transitioned: false,
             device_ready: false,
             stream: None,
+            remote: None,
+            volume: 1.,
             decoder: None,
             status: PlaybackStatus::Stopped,
             spectrum: SpectrumAnalyzer::new(),
@@ -310,7 +403,7 @@ impl AudioEngine {
         self.track_finished = false;
         self.output.handed_off.store(false, Ordering::Relaxed);
         self.status = PlaybackStatus::Loading;
-        if let Some(stream) = self.stream {
+        if self.stream.is_some() || self.remote.is_some() {
             let mut output = StreamOutput::new(
                 Arc::clone(&decoder.ring),
                 Arc::clone(&decoder.status.played_frames),
@@ -322,7 +415,7 @@ impl AudioEngine {
             if paused {
                 self.status = PlaybackStatus::Paused;
             } else {
-                unsafe { ffi::PlayAudioStream(stream) };
+                self.play_output();
             }
         } else {
             self.last_error = Some("Audio device unavailable".into());
@@ -333,7 +426,9 @@ impl AudioEngine {
     pub fn pause(&mut self) {
         if self.status == PlaybackStatus::Playing || self.status == PlaybackStatus::Loading {
             self.status = PlaybackStatus::Paused;
-            if let Some(stream) = self.stream {
+            if let Some(remote) = &self.remote {
+                remote.suspend(true);
+            } else if let Some(stream) = self.stream {
                 unsafe {
                     ffi::PauseAudioStream(stream);
                 }
@@ -352,8 +447,8 @@ impl AudioEngine {
             } else {
                 PlaybackStatus::Loading
             };
-            if let (Some(stream), Some(_)) = (self.stream, &self.decoder) {
-                unsafe { ffi::PlayAudioStream(stream) };
+            if self.has_decoder() {
+                self.play_output();
             }
         }
     }
@@ -361,10 +456,15 @@ impl AudioEngine {
     pub fn stop(&mut self) {
         self.next = None;
         self.transitioned = false;
+        if let Some(remote) = &self.remote {
+            remote.suspend(self.has_decoder() && !self.output.finished.load(Ordering::Acquire));
+        }
         if let Some(stream) = self.stream {
             unsafe {
                 ffi::StopAudioStream(stream);
             }
+        }
+        if self.decoder.is_some() {
             OUTPUT.lock().unwrap().take();
         }
         self.decoder = None;
@@ -375,6 +475,11 @@ impl AudioEngine {
     pub fn seek(&mut self, secs: f64) {
         self.cancel_next();
         if let Some(dec) = &self.decoder {
+            let mut remote = self.remote.as_ref().map(|remote| remote.0.lock().unwrap());
+            if let Some(state) = &mut remote {
+                state.reset = state.reset.wrapping_add(1);
+                state.buffered = 0;
+            }
             let mut output = OUTPUT.lock().unwrap();
             dec.ring.seek(secs);
             if let Some(output) = output.as_mut() {
@@ -484,6 +589,32 @@ mod tests {
 
     fn test_output() -> StreamOutput {
         StreamOutput::new(PcmRingBuffer::new(), Arc::default(), Arc::default())
+    }
+
+    #[test]
+    fn remote_output_only_advances_when_enabled_and_limits_lyric_delay() {
+        let output = test_output();
+        let frames = output.played_frames.clone();
+        assert!(output.ring.push_blocking(&[1200; 4000], &AtomicBool::new(false)));
+        output.ring.set_eof();
+        *OUTPUT.lock().unwrap() = Some(output);
+        let remote = RemoteAudio::default();
+        remote.set_latency(441);
+        let mut samples = [0; 1764];
+        assert_eq!(remote.render(&mut samples), (0, false));
+        assert_eq!(frames.load(Ordering::Relaxed), 0);
+        let mut engine = AudioEngine::new();
+        engine.route(Some(remote.clone()));
+        engine.volume(0.5);
+        engine.play_output();
+        assert_eq!(remote.render(&mut samples), (0, true));
+        assert!(samples.iter().all(|sample| *sample == 600));
+        assert_eq!(remote.delay_ms(), 10);
+        engine.route(None);
+        assert_eq!(remote.render(&mut samples), (1, false));
+        assert_eq!(remote.delay_ms(), 0);
+        assert_eq!(frames.load(Ordering::Relaxed), 882);
+        OUTPUT.lock().unwrap().take();
     }
 
     #[test]

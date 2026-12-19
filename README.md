@@ -15,6 +15,12 @@ Avant-garde Rust NetEase Cloud Music player for Gizlet OS handhelds (R36S / R36M
 
 ## Playing music
 
+**AirPlay audio (native app)**. On the Now Playing stage, select AirPlay at the right end of the playback controls. The picker searches the local network for seven seconds. Select a speaker with A, search again, or close with B. Playback stays on the current output during discovery and connection. To disconnect, open AirPlay and select Switch to this device. If a connected receiver drops out, CloudWave pauses.
+
+Use trusted Wi-Fi. Discovery uses mDNS (`_raop._tcp` and `_airplay._tcp`) on private or link-local IPv4 networks. The sender streams unencrypted AirPlay 1 audio (RAOP, stereo 44.1 kHz, 16-bit ALAC over UDP). Account credentials, source URLs and local paths stay on the handheld. Passwords, PIN pairing and AirPlay 2-only receivers are unsupported.
+
+**Full lyrics**. Select the lyrics on the stage with A. Original and translated lines wrap together, and the number of surrounding verses adapts to the available height. Press Y to cycle normal, compact and roomy spacing. For very long verses, pages advance every eight seconds. Browse with up/down, press A to play from a line, and use B to follow playback again or exit.
+
 **Local playback (native app)**. Open Library → Local music · TF2. CloudWave reads `Music` and `音乐` on the card, plus folders explicitly included in Folders. Select a song to play it. Press X on a local track for queue and playlist actions, Y to hide a version, or use left/right to page through long lists. Use Settings → Start page → TF2 for guest/offline launch without waiting for Discover. Select Continue to resume. On desktop set `CLOUDWAVE_TF2` to a test directory containing the two music folders. Gizlet's R36 disk configuration can override the default `/media/tf2`.
 
 - Local FLAC, WAV, MP3, AAC-LC, M4A with AAC and Ogg Vorbis use the existing native audio engine. CUE subtracks are relative to their parent file. APE and WV remain unsupported in this build.

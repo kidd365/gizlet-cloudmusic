@@ -1,3 +1,4 @@
+mod airplay;
 mod audio;
 mod cache;
 mod companion;
@@ -194,6 +195,7 @@ impl CloudWaveApp {
         );
 
         let model = UiModel {
+            airplay: None,
             batch: Default::default(),
             source_spec: None,
             device_output: None,
@@ -386,6 +388,8 @@ impl CloudWaveApp {
     fn switch_account(&mut self, client: NcmClient, profile: Option<ncm::models::UserProfile>, clear: bool) {
         self.remember_position();
         self.stop_playback();
+        self.audio.route(None);
+        self.model.airplay = None;
         self.media.end();
         self.close_overlay();
         if clear {
@@ -1357,6 +1361,7 @@ impl App for CloudWaveApp {
         }
         let select_pressed = self.local_controls.poll_select(cx.now, foreground);
         let mut redraw = self.was_hidden && !is_hidden;
+        redraw |= self.poll_airplay();
         if self.local_controls.enabled
             && self.local_controls.line_step != 0
             && matches!(self.model.subpages.last(), Some(SubPage::Lyrics))
@@ -1659,6 +1664,17 @@ impl App for CloudWaveApp {
                 self.data_action(action);
             }
             Msg::ClearHistory => self.model.overlay = Some(Overlay::History),
+            Msg::OpenAirPlay => {
+                self.close_overlay();
+                self.model.overlay = Some(Overlay::AirPlay(Box::new(airplay::Discovery::start())));
+            }
+            Msg::Cast(address) => self.choose_receiver(address),
+            Msg::PlayHere => {
+                self.close_overlay();
+                self.audio.route(None);
+                self.model.airplay = None;
+                self.show_toast(if eng { "Playing on this device" } else { "已切换到本机" }, cx.now);
+            }
             Msg::OpenSound => {
                 self.close_overlay();
                 self.model.subpages.push(SubPage::Sound);
